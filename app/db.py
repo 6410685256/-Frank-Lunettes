@@ -32,12 +32,21 @@ def init():
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript((Path(__file__).parent / "schema.sql").read_text("utf-8"))
     with tx(c):
+        # ลูกค้าอยู่กับสาขาที่บันทึก ; ฐานข้อมูลรุ่นก่อนไม่มีคอลัมน์นี้
+        if "branch_id" not in {r["name"] for r in c.execute("PRAGMA table_info(customers)")}:
+            c.execute("ALTER TABLE customers ADD COLUMN branch_id INTEGER REFERENCES branches(id)")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_cust_branch ON customers(branch_id)")
         if not c.execute("SELECT 1 FROM branches").fetchone():
             c.execute("""INSERT INTO branches(code,name,company,tax_branch,address,phone,tax_id) VALUES
               ('BN','บางนา','บริษัท มัสแตง วิชั่น จำกัด','00002','เลขที่ 611 ถนนเทพรัตน แขวงบางนาเหนือ เขตบางนา กรุงเทพฯ 10260','081-427-1197','0-1055-63121-73-8')""")
             c.execute("INSERT INTO branches(code,name,company,tax_id) VALUES('SPO','SPO','บริษัท มัสแตง วิชั่น จำกัด','0-1055-63121-73-8')")
         # รายการพื้นฐานที่หน้าขายต้องใช้ แม้เป็นเครื่องใหม่ที่ยังไม่มีข้อมูล
         c.execute("INSERT OR IGNORE INTO customers(code,first_name) VALUES('900001','ลูกค้าทั่วไป')")
+        # ลูกค้าเดิมที่ยังไม่ระบุสาขา: ใช้สาขาที่ซื้อครั้งแรก ไม่เคยซื้อก็ใช้สาขาที่นำเข้า Excel ไว้
+        c.execute("""UPDATE customers SET branch_id=COALESCE(
+            (SELECT s.branch_id FROM sales s WHERE s.customer_id=customers.id ORDER BY s.id LIMIT 1),
+            (SELECT branch_id FROM stock_moves WHERE kind='import' ORDER BY id LIMIT 1),
+            (SELECT MIN(id) FROM branches)) WHERE branch_id IS NULL AND code<>'900001'""")
         for v in (("Deposit", "ค่ามัดจำสินค้า", "ค่ามัดจำ", "FRANK"), ("other", "อื่นๆ", "อื่นๆ", "Other")):
             c.execute("INSERT OR IGNORE INTO products(code,name,category,supplier,track_stock) VALUES(?,?,?,?,0)", v)
         c.execute("INSERT INTO lots(product_id) SELECT id FROM products p WHERE NOT EXISTS(SELECT 1 FROM lots WHERE product_id=p.id)")

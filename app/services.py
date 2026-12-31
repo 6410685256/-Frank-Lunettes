@@ -76,7 +76,7 @@ def add_branch(c, u, d):
 def used_branches(c):
     """สาขาที่มีพนักงานหรือรายการแล้ว จะลบไม่ได้"""
     return {r[0] for r in c.execute("""SELECT branch_id FROM users UNION SELECT branch_id FROM sales UNION SELECT branch_id FROM stock_moves
-        UNION SELECT branch_id FROM jobs UNION SELECT from_branch FROM transfers UNION SELECT to_branch FROM transfers""")}
+        UNION SELECT branch_id FROM jobs UNION SELECT branch_id FROM customers WHERE branch_id IS NOT NULL UNION SELECT from_branch FROM transfers UNION SELECT to_branch FROM transfers""")}
 
 
 def delete_branch(c, u, bid):
@@ -84,7 +84,7 @@ def delete_branch(c, u, bid):
     if not b:
         raise AppError("ไม่พบสาขานี้")
     if bid in used_branches(c):
-        raise AppError("ลบไม่ได้ เพราะสาขานี้มีพนักงานหรือรายการแล้ว")
+        raise AppError("ลบไม่ได้ เพราะสาขานี้มีพนักงาน ลูกค้า หรือรายการแล้ว")
     # เจ้าของร้านที่กำลังเปิดดูสาขานี้อยู่ ให้กลับไปสาขาประจำของตัวเอง
     c.execute("UPDATE sessions SET branch_id=(SELECT branch_id FROM users WHERE id=user_id) WHERE branch_id=?", [bid])
     c.execute("DELETE FROM doc_sequences WHERE branch_id=?", [bid])
@@ -111,17 +111,35 @@ def cust_address(r):
     return norm(a + (f" โทร.{r['phone']}" if r["phone"] else ""))
 
 
-def save_customer(c, d, cid=None):
+def visible(u):
+    """เงื่อนไข SQL ของลูกค้าที่ผู้ใช้เห็นได้: เจ้าของเห็นทุกคน พนักงานเห็นเฉพาะลูกค้าที่สาขาตัวเองบันทึกหรือเคยขาย/รับงานให้"""
+    if u["role"] == "owner":
+        return "1=1", []
+    return """(customers.branch_id=? OR customers.code=? OR customers.id IN(SELECT customer_id FROM sales WHERE branch_id=?
+        UNION SELECT x.customer_id FROM sale_lines x JOIN sales s ON s.id=x.sale_id WHERE s.branch_id=? AND x.customer_id IS NOT NULL
+        UNION SELECT customer_id FROM jobs WHERE branch_id=?))""", [u["branch_id"], WALKIN] + [u["branch_id"]] * 3
+
+
+def get_customer(c, u, cid):
+    w, a = visible(u)
+    r = c.execute(f"SELECT * FROM customers WHERE id=? AND {w}", [cid, *a]).fetchone()
+    if not r:
+        raise AppError("ไม่พบลูกค้า")
+    return r
+
+
+def save_customer(c, u, d, cid=None):
     v = [norm(d.get(k)) for k in CUST]
     if not v[0]:
         raise AppError("กรอกชื่อลูกค้า")
     if cid:
+        get_customer(c, u, cid)
         c.execute(f"UPDATE customers SET {','.join(k + '=?' for k in CUST)} WHERE id=?", v + [cid])
         return cid
     code = c.execute("SELECT COALESCE(MAX(CAST(code AS INTEGER)),100000)+1 FROM customers WHERE code NOT GLOB '*[^0-9]*' AND CAST(code AS INTEGER)<900000").fetchone()[0]
     if code >= 900000:
         raise AppError("รหัสลูกค้าเต็มช่วงแล้ว")
-    return c.execute(f"INSERT INTO customers(code,{','.join(CUST)}) VALUES(?{',?' * len(CUST)})", [str(code)] + v).lastrowid
+    return c.execute(f"INSERT INTO customers(branch_id,code,{','.join(CUST)}) VALUES(?,?{',?' * len(CUST)})", [u["branch_id"], str(code)] + v).lastrowid
 
 
 def save_rx(c, cid, d):
@@ -142,12 +160,13 @@ def move(c, u, branch, lot_id, qty, kind, **k):
 
 
 def product_info(c, branch, rows, owner):
+    """พนักงานเห็นจำนวนและราคาที่ขายครั้งก่อนของสาขาตัวเองเท่านั้น"""
     out = []
     for p in rows:
         lots = [dict(r) for r in c.execute("""SELECT l.id,l.lot,l.cost,COALESCE((SELECT SUM(qty) FROM stock_moves m WHERE m.lot_id=l.id AND m.branch_id=?),0) bal
                  FROM lots l WHERE product_id=? ORDER BY l.lot<>'',l.id""", [branch, p["id"]])]
         last = c.execute("""SELECT x.price FROM sale_lines x JOIN lots l ON l.id=x.lot_id JOIN sales s ON s.id=x.sale_id
-                 WHERE l.product_id=? AND x.price>0 AND s.status='ok' ORDER BY x.id DESC LIMIT 1""", [p["id"]]).fetchone()
+                 WHERE l.product_id=? AND x.price>0 AND s.status='ok' AND (? OR s.branch_id=?) ORDER BY x.id DESC LIMIT 1""", [p["id"], bool(owner), branch]).fetchone()
         if not owner:
             for l in lots:
                 l.pop("cost")
@@ -159,8 +178,8 @@ def find_products(c, branch, q, owner, limit=15):
     q = norm(q)
     like = f"%{q}%"
     rows = c.execute("""SELECT * FROM products WHERE active=1 AND (code LIKE ? OR name LIKE ? OR model LIKE ?
-         OR id IN(SELECT l.product_id FROM stock_moves m JOIN lots l ON l.id=m.lot_id WHERE m.box=? AND m.box<>''))
-         ORDER BY code=? DESC, code LIKE ? DESC, name LIMIT ?""", [like, like, like, q, q, q + "%", limit]).fetchall()
+         OR id IN(SELECT l.product_id FROM stock_moves m JOIN lots l ON l.id=m.lot_id WHERE m.box=? AND m.box<>'' AND (? OR m.branch_id=?)))
+         ORDER BY code=? DESC, code LIKE ? DESC, name LIMIT ?""", [like, like, like, q, bool(owner), branch, q, q + "%", limit]).fetchall()
     return product_info(c, branch, rows, owner)
 
 
@@ -232,7 +251,8 @@ def _lines(c, u, d, old_cost):
             raise AppError(f"บรรทัด {i}: ส่วนลดมากกว่าราคา")
         cust = None
         if norm(x.get("customer_code")):
-            r = c.execute("SELECT id FROM customers WHERE code=?", [norm(x["customer_code"])]).fetchone()
+            w, a = visible(u)
+            r = c.execute(f"SELECT id FROM customers WHERE code=? AND {w}", [norm(x["customer_code"]), *a]).fetchone()
             if not r:
                 raise AppError(f"บรรทัด {i}: ไม่พบรหัสลูกค้า {x['customer_code']}")
             cust = r[0]
@@ -273,11 +293,10 @@ def _undo_stock(c, u, s, note):
         move(c, u, s["branch_id"], r["lot_id"], -r["q"], "sale_undo", sale=s["id"], ref=s["doc_no"], note=note)
 
 
-def _customer(c, d):
-    r = c.execute("SELECT id FROM customers WHERE id=?", [d.get("customer_id")]).fetchone()
-    if not r:
+def _customer(c, u, d):
+    if not d.get("customer_id"):
         raise AppError("เลือกลูกค้า")
-    return r[0]
+    return get_customer(c, u, d["customer_id"])["id"]
 
 
 def _sale_date(u, d, keep=None):
@@ -295,7 +314,7 @@ def create_sale(c, u, branch, d):
         r = c.execute("SELECT id FROM sales WHERE client_token=? AND branch_id=?", [token, branch]).fetchone()
         if r:
             return r[0]
-    day, cust = _sale_date(u, d), _customer(c, d)
+    day, cust = _sale_date(u, d), _customer(c, u, d)
     lines = _lines(c, u, d, {})
     total = sum(x["net"] for x in lines)
     pays = _payments(d, total)
@@ -329,7 +348,7 @@ def update_sale(c, u, sid, d):
     if period(day) != period(s["sale_date"]):
         raise AppError("เปลี่ยนวันขายข้ามเดือนไม่ได้ เพราะเลขที่เอกสารผูกกับเดือน")
     old = c.execute("SELECT * FROM sale_lines WHERE sale_id=? ORDER BY line_no", [sid]).fetchall()
-    cust = _customer(c, d)
+    cust = _customer(c, u, d)
     lines = _lines(c, u, d, {r["lot_id"]: r["unit_cost"] for r in old})
     total = sum(x["net"] for x in lines)
     pays = _payments(d, total)
@@ -411,7 +430,7 @@ def finish_transfer(c, u, tid, action):
 
 # ---------- ใบรับสินค้า ----------
 def create_job(c, u, branch, d):
-    cust, price, dep = _customer(c, d), satang(d.get("price")), satang(d.get("deposit"))
+    cust, price, dep = _customer(c, u, d), satang(d.get("price")), satang(d.get("deposit"))
     if price < 0 or dep < 0 or dep > price:
         raise AppError("มัดจำต้องไม่เกินราคา")
     due = iso(d["due_date"], "วันรับสินค้า") if d.get("due_date") else ""

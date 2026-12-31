@@ -156,6 +156,8 @@ def home(req: Request, u=Depends(user), c=Depends(conn)):
     one = lambda q, *a: c.execute(q, a).fetchone()
     return page(req, c, u, "home.html",
         day=one("SELECT COUNT(*) n,COALESCE(SUM(total),0) t FROM sales WHERE branch_id=? AND sale_date=? AND status='ok'", b, today()),
+        every=c.execute("""SELECT b.id,b.name,COUNT(s.id) n,COALESCE(SUM(s.total),0) t FROM branches b LEFT JOIN sales s ON s.branch_id=b.id AND s.sale_date=? AND s.status='ok'
+            GROUP BY b.id ORDER BY b.id""", [today()]).fetchall() if u["owner"] else [],
         incoming=one("SELECT COUNT(*) FROM transfers WHERE to_branch=? AND status='sent'", b)[0],
         ready=one("SELECT COUNT(*) FROM jobs WHERE branch_id=? AND status='ready'", b)[0],
         late=one("SELECT COUNT(*) FROM jobs WHERE branch_id=? AND status='waiting' AND due_date<>'' AND due_date<=?", b, today())[0],
@@ -166,7 +168,7 @@ def home(req: Request, u=Depends(user), c=Depends(conn)):
 @app.get("/sell")
 def sell(req: Request, edit: int = 0, customer: int = 0, u=Depends(user), c=Depends(conn)):
     init = {"edit": None}
-    cust = c.execute("SELECT * FROM customers WHERE id=?", [customer]).fetchone() if customer else c.execute("SELECT * FROM customers WHERE code=?", [sv.WALKIN]).fetchone()
+    cust = sv.get_customer(c, u, customer) if customer else c.execute("SELECT * FROM customers WHERE code=?", [sv.WALKIN]).fetchone()
     if edit:
         s = sv.get_sale(c, edit, u)
         if s["branch_id"] != u["branch_id"]:
@@ -199,29 +201,31 @@ def cust_json(r):
     return {"id": r["id"], "code": r["code"], "name": sv.cust_name(r), "phone": r["phone"], "address": sv.cust_address(r)}
 
 
-def find_customers(c, q, limit=15):
+def find_customers(c, u, q, limit=15):
     q = norm(q)
+    w, a = sv.visible(u)
     digits = "".join(ch for ch in q if ch.isdigit())
-    return c.execute("""SELECT * FROM customers WHERE code LIKE ? OR first_name||' '||last_name LIKE ?
-        OR (?<>'' AND length(?)>=4 AND replace(replace(phone,'-',''),' ','') LIKE ?) ORDER BY code=? DESC,CAST(code AS INTEGER) DESC LIMIT ?""",
-        [q + "%", f"%{q}%", digits, digits, f"%{digits}%", q, limit]).fetchall()
+    return c.execute(f"""SELECT * FROM customers WHERE {w} AND (code LIKE ? OR first_name||' '||last_name LIKE ?
+        OR (?<>'' AND length(?)>=4 AND replace(replace(phone,'-',''),' ','') LIKE ?)) ORDER BY code=? DESC,CAST(code AS INTEGER) DESC LIMIT ?""",
+        [*a, q + "%", f"%{q}%", digits, digits, f"%{digits}%", q, limit]).fetchall()
 
 
 @app.get("/api/customers")
 def api_customers(q: str = "", u=Depends(user), c=Depends(conn)):
-    return [cust_json(r) for r in find_customers(c, q)] if norm(q) else []
+    return [cust_json(r) for r in find_customers(c, u, q)] if norm(q) else []
 
 
 @app.get("/api/customers/{cid}/rx")
 def api_rx(cid: int, u=Depends(user), c=Depends(conn)):
+    sv.get_customer(c, u, cid)
     r = c.execute("SELECT * FROM prescriptions WHERE customer_id=? ORDER BY id DESC LIMIT 1", [cid]).fetchone()
     return dict(r) if r else {}
 
 
 # ---------- รายการขาย ----------
 def scope(u, branch):
-    """พนักงานเห็นเฉพาะสาขาตัวเอง ; เจ้าของเลือกสาขาหรือดูรวม (0)"""
-    return u["branch_id"] if not u["owner"] or branch is None else (branch or None)
+    """พนักงานเห็นเฉพาะสาขาตัวเองเสมอ ; เจ้าของเห็นทุกสาขา (None) หรือเลือกดูทีละสาขา"""
+    return (branch or None) if u["owner"] else u["branch_id"]
 
 
 def rng(d1, d2):
@@ -289,7 +293,7 @@ def print_blank(req: Request, kind: str, u=Depends(user), c=Depends(conn)):
 
 @app.get("/print/envelope/{cid}")
 def print_env(req: Request, cid: int, u=Depends(user), c=Depends(conn)):
-    return page(req, c, u, "print_envelope.html", cust=c.execute("SELECT * FROM customers WHERE id=?", [cid]).fetchone(), b=c.execute("SELECT * FROM branches WHERE id=?", [u["branch_id"]]).fetchone())
+    return page(req, c, u, "print_envelope.html", cust=sv.get_customer(c, u, cid), b=c.execute("SELECT * FROM branches WHERE id=?", [u["branch_id"]]).fetchone())
 
 
 @app.get("/print/job/{jid}")
@@ -312,24 +316,23 @@ def print_doc(req: Request, kind: str, sid: int, u=Depends(user), c=Depends(conn
 # ---------- ลูกค้า ----------
 @app.get("/customers")
 def customers(req: Request, q: str = "", u=Depends(user), c=Depends(conn)):
-    rows = find_customers(c, q, 100) if norm(q) else c.execute("SELECT * FROM customers WHERE code<>? ORDER BY id DESC LIMIT 50", [sv.WALKIN]).fetchall()
-    return page(req, c, u, "customers.html", rows=rows, q=q, n=c.execute("SELECT COUNT(*) FROM customers").fetchone()[0])
+    w, a = sv.visible(u)
+    rows = find_customers(c, u, q, 100) if norm(q) else c.execute(f"SELECT * FROM customers WHERE code<>? AND {w} ORDER BY id DESC LIMIT 50", [sv.WALKIN, *a]).fetchall()
+    return page(req, c, u, "customers.html", rows=rows, q=q, n=c.execute(f"SELECT COUNT(*) FROM customers WHERE code<>? AND {w}", [sv.WALKIN, *a]).fetchone()[0])
 
 
 @app.get("/customers/{cid}")
 def customer(req: Request, cid: int, u=Depends(user), c=Depends(conn)):
-    k = c.execute("SELECT * FROM customers WHERE id=?", [cid]).fetchone()
-    if not k:
-        raise AppError("ไม่พบลูกค้า")
+    k = sv.get_customer(c, u, cid)
     lines = c.execute("""SELECT s.id,s.doc_no,s.sale_date,b.name branch,x.description,x.qty,x.net,s.branch_id FROM sale_lines x JOIN sales s ON s.id=x.sale_id JOIN branches b ON b.id=s.branch_id
-        WHERE s.status='ok' AND COALESCE(x.customer_id,s.customer_id)=? ORDER BY s.sale_date DESC,s.id DESC,x.line_no LIMIT 200""", [cid]).fetchall()
+        WHERE s.status='ok' AND COALESCE(x.customer_id,s.customer_id)=? AND (? OR s.branch_id=?) ORDER BY s.sale_date DESC,s.id DESC,x.line_no LIMIT 200""", [cid, u["owner"], u["branch_id"]]).fetchall()
     return page(req, c, u, "customer.html", k=k, rx=c.execute("SELECT * FROM prescriptions WHERE customer_id=? ORDER BY id DESC", [cid]).fetchall(), lines=lines)
 
 
 @app.post("/api/customers")
 def api_cust(d: dict = Body(), u=Depends(user), c=Depends(conn)):
     with tx(c):
-        cid = sv.save_customer(c, d, int(d["id"]) if d.get("id") else None)
+        cid = sv.save_customer(c, u, d, int(d["id"]) if d.get("id") else None)
         if d.get("id"):
             sv.log(c, u, "แก้ไขลูกค้า", {"id": cid})
     return cust_json(c.execute("SELECT * FROM customers WHERE id=?", [cid]).fetchone()) | {"go": f"/customers/{cid}"}
@@ -338,18 +341,25 @@ def api_cust(d: dict = Body(), u=Depends(user), c=Depends(conn)):
 @app.post("/api/customers/{cid}/rx")
 def api_add_rx(cid: int, d: dict = Body(), u=Depends(user), c=Depends(conn)):
     with tx(c):
+        sv.get_customer(c, u, cid)
         sv.save_rx(c, cid, d)
     return {"go": f"/customers/{cid}"}
 
 
 # ---------- สต็อก ----------
+def own_branches(c, u):
+    return c.execute("SELECT * FROM branches WHERE ? OR id=? ORDER BY id", [u["owner"], u["branch_id"]]).fetchall()
+
+
 @app.get("/stock")
 def stock(req: Request, q: str = "", cat: str = "", low: str = "", u=Depends(user), c=Depends(conn)):
-    bs = c.execute("SELECT * FROM branches ORDER BY id").fetchall()
+    bs = own_branches(c, u)
     w, a = "p.track_stock=1", []
+    if not u["owner"]:  # พนักงานเห็นเฉพาะสินค้าที่เคยเข้าสาขาตัวเอง
+        w, a = w + " AND p.id IN(SELECT l.product_id FROM stock_moves m JOIN lots l ON l.id=m.lot_id WHERE m.branch_id=?)", [u["branch_id"]]
     if norm(q):
-        w += """ AND (p.code LIKE ? OR p.name LIKE ? OR p.model LIKE ? OR p.supplier LIKE ? OR p.id IN(SELECT l.product_id FROM stock_moves m JOIN lots l ON l.id=m.lot_id WHERE m.box=? AND m.box<>''))"""
-        a += [f"%{norm(q)}%"] * 4 + [norm(q)]
+        w += """ AND (p.code LIKE ? OR p.name LIKE ? OR p.model LIKE ? OR p.supplier LIKE ? OR p.id IN(SELECT l.product_id FROM stock_moves m JOIN lots l ON l.id=m.lot_id WHERE m.box=? AND m.box<>'' AND (? OR m.branch_id=?)))"""
+        a += [f"%{norm(q)}%"] * 4 + [norm(q), u["owner"], u["branch_id"]]
     if cat:
         w, a = w + " AND p.category=?", a + [cat]
     if low:
@@ -358,7 +368,7 @@ def stock(req: Request, q: str = "", cat: str = "", low: str = "", u=Depends(use
     rows = c.execute(f"""SELECT * FROM (SELECT l.product_id,{cols} FROM lots l LEFT JOIN stock_moves m ON m.lot_id=l.id GROUP BY l.product_id) t
         JOIN products p ON p.id=t.product_id WHERE {w} ORDER BY p.name,p.code LIMIT 300""", a).fetchall()
     cats = [r[0] for r in c.execute("SELECT DISTINCT category FROM products WHERE category<>'' ORDER BY 1")]
-    return page(req, c, u, "stock.html", rows=rows, q=q, cat=cat, low=low, cats=cats)
+    return page(req, c, u, "stock.html", branches=bs, rows=rows, q=q, cat=cat, low=low, cats=cats)
 
 
 @app.get("/stock/{pid}")
@@ -367,9 +377,9 @@ def product(req: Request, pid: int, u=Depends(user), c=Depends(conn)):
     if not p:
         raise AppError("ไม่พบสินค้า")
     lots = c.execute("SELECT * FROM lots WHERE product_id=? ORDER BY id", [pid]).fetchall()
-    bal = {(r[0], r[1]): r[2] for r in c.execute("SELECT lot_id,branch_id,SUM(qty) FROM stock_moves WHERE lot_id IN(SELECT id FROM lots WHERE product_id=?) GROUP BY 1,2", [pid])}
-    moves = c.execute("""SELECT m.*,l.lot,b.name branch FROM stock_moves m JOIN lots l ON l.id=m.lot_id JOIN branches b ON b.id=m.branch_id WHERE l.product_id=? ORDER BY m.id DESC LIMIT 300""", [pid]).fetchall()
-    return page(req, c, u, "product.html", p=p, lots=lots, bal=bal, moves=moves)
+    bal = {(r[0], r[1]): r[2] for r in c.execute("SELECT lot_id,branch_id,SUM(qty) FROM stock_moves WHERE lot_id IN(SELECT id FROM lots WHERE product_id=?) AND (? OR branch_id=?) GROUP BY 1,2", [pid, u["owner"], u["branch_id"]])}
+    moves = c.execute("""SELECT m.*,l.lot,b.name branch FROM stock_moves m JOIN lots l ON l.id=m.lot_id JOIN branches b ON b.id=m.branch_id WHERE l.product_id=? AND (? OR m.branch_id=?) ORDER BY m.id DESC LIMIT 300""", [pid, u["owner"], u["branch_id"]]).fetchall()
+    return page(req, c, u, "product.html", branches=own_branches(c, u), p=p, lots=lots, bal=bal, moves=moves)
 
 
 @app.post("/api/stock/receive")
@@ -439,7 +449,7 @@ def api_finish(tid: int, action: str, u=Depends(user), c=Depends(conn)):
 def jobs(req: Request, customer: int = 0, all: int = 0, u=Depends(user), c=Depends(conn)):
     rows = c.execute(f"""SELECT j.*,k.first_name,k.last_name,k.phone FROM jobs j JOIN customers k ON k.id=j.customer_id WHERE j.branch_id=? {'' if all else "AND j.status IN('waiting','ready')"}
         ORDER BY j.due_date='',j.due_date,j.id DESC LIMIT 300""", [u["branch_id"]]).fetchall()
-    k = c.execute("SELECT * FROM customers WHERE id=?", [customer]).fetchone() if customer else None
+    k = sv.get_customer(c, u, customer) if customer else None
     rx = c.execute("SELECT * FROM prescriptions WHERE customer_id=? ORDER BY id DESC LIMIT 1", [customer]).fetchone() if customer else None
     return page(req, c, u, "jobs.html", rows=rows, all=all, k=cust_json(k) if k else None, rx=dict(rx) if rx else {})
 

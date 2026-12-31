@@ -101,6 +101,46 @@ class Flow(unittest.TestCase):
         self.bad(self.spo.post(f"/api/transfers/{tid}/receive", json={}), "ไปแล้ว")
         self.bad(self.bn.post("/api/transfers", json=dict(to_branch=2, lines=[dict(lot_id=self.lot, qty=9999)])), "ไม่พอ")
 
+    def test_staff_see_only_own_branch(self):
+        """ทุกทางที่พนักงาน SPO อาจเห็นข้อมูลบางนา ต้องปิด ; เจ้าของเห็นครบ"""
+        k = self.ok(self.bn.post("/api/customers", json=dict(first_name="ลับบางนา", phone="0899998888"))); i = k["id"]
+        self.ok(self.bn.post(f"/api/customers/{i}/rx", json=dict(r="-9.75")))
+        self.ok(self.bn.post("/api/stock/receive", json=dict(code="BNONLY", name="ของบางนา", qty="7", box="BOXBN", list_price="555")))
+        lot = self.bn.get("/api/products?q=BNONLY").json()[0]["lots"][0]["id"]
+        s = self.ok(self.bn.post("/api/sales", json=self.sale(4321, lot=lot, customer_id=i)))
+        j = self.ok(self.bn.post("/api/jobs", json=dict(customer_id=i, price="2000")))["open"]
+        for q in ("ลับ", k["code"], "0899998888"):
+            self.assertEqual([len(x.get(f"/api/customers?q={q}").json()) for x in (self.bn, self.spo, self.own)], [1, 0, 1])
+        for p in (f"/customers/{i}", f"/sell?customer={i}", f"/jobs?customer={i}", f"/print/envelope/{i}", f"/api/customers/{i}/rx", f"/sales/{s['id']}", f"/print/sale/{s['id']}", f"/sell?edit={s['id']}", j):
+            r = self.spo.get(p); self.assertEqual(r.status_code, 400, p); self.assertNotIn("ลับบางนา", r.text); self.assertEqual(self.bn.get(p).status_code, 200, p)
+        for url, d in ((f"/api/customers/{i}/rx", dict(r="1")), ("/api/customers", dict(id=i, first_name="x")), ("/api/sales", self.sale(customer_id=i)), ("/api/jobs", dict(customer_id=i, price="1"))):
+            self.bad(self.spo.post(url, json=d), "ไม่พบลูกค้า")
+        x = self.sale(); x["lines"][0]["customer_code"] = k["code"]; self.bad(self.spo.post("/api/sales", json=x), "ไม่พบรหัสลูกค้า")
+        pid = self.bn.get("/api/products?q=BNONLY").json()[0]["id"]
+        self.assertEqual(self.spo.get("/api/products?q=BOXBN").json(), [])
+        p = self.spo.get("/api/products?q=BNONLY").json()[0]; self.assertEqual((p["stock"], p["last_price"]), (0, None))
+        t = self.spo.get(f"/stock/{pid}").text
+        for w in ("คงเหลือ บางนา", "BOXBN", s["doc_no"] + "</a>"): self.assertNotIn(w, t)
+        for url in ("/", "/sales?branch=1", "/sales?branch=0&q=" + "ลับ", "/reports?branch=1", "/stock", "/stock?q=BNONLY", "/customers", "/jobs?all=1", "/transfers"):
+            t = self.spo.get(url).text
+            for w in ("ลับบางนา", "ของบางนา", "คงเหลือ บางนา", "4,321.00"): self.assertNotIn(w, t, url)
+        wb = openpyxl.load_workbook(io.BytesIO(self.spo.get("/export?branch=1").content)); self.assertNotIn("ลับบางนา", str([[v.value for v in r] for w in wb for r in w]))
+        for url, w in (("/sales", "ลับบางนา"), ("/reports", "ของบางนา"), ("/stock", "คงเหลือ SPO"), ("/stock", "คงเหลือ บางนา"), ("/customers", "ลับบางนา"), ("/", "รวมทุกสาขา")):
+            self.assertIn(w, self.own.get(url).text, url)
+        m = self.ok(self.spo.post("/api/customers", json=dict(first_name="ลูกค้าเอสพีโอ"))); self.assertEqual(self.bn.get(f"/customers/{m['id']}").status_code, 400)
+        self.ok(self.spo.post("/api/sales", json=self.sale(customer_id=m["id"]))); self.ok(self.spo.post("/api/sales", json=self.sale()))
+
+    def test_old_database_upgrade(self):
+        """ฐานข้อมูลรุ่นก่อน (ไม่มีสาขาของลูกค้า) เปิดด้วยรุ่นนี้แล้วแบ่งสาขาให้เอง"""
+        import subprocess
+        d = tempfile.mkdtemp()
+        code = ("from app import db;db.init();c=db.connect();c.execute('DROP INDEX ix_cust_branch');c.execute('ALTER TABLE customers DROP COLUMN branch_id');"
+                "c.execute(\"INSERT INTO customers(code,first_name) VALUES('1','A'),('2','B')\");"
+                "c.execute(\"INSERT INTO sales(branch_id,doc_no,sale_date,customer_id,total,created_at) SELECT 2,'x','2026-01-01',id,0,'' FROM customers WHERE code='2'\");"
+                "c.close();db.init();db.init();c=db.connect();print([r[0] for r in c.execute('SELECT branch_id FROM customers ORDER BY code')],c.execute('PRAGMA integrity_check').fetchone()[0],c.execute('PRAGMA foreign_key_check').fetchall())")
+        r = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parent.parent, env={**os.environ, "FRANK_DATA": d, "FRANK_BACKUPS": d + "/bk"}, capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "[1, 2, None] ok []", r.stderr)
+
     def test_add_branch(self):
         o, url = self.own, "/api/settings/branch"
         self.assertEqual(self.bn.post(url, json=dict(name="แอบเพิ่ม")).status_code, 400)
@@ -131,7 +171,7 @@ class Flow(unittest.TestCase):
     def test_customers_jobs_pages_export(self):
         k = self.ok(self.bn.post("/api/customers", json=dict(first_name="<b>ทดสอบ</b>", phone="081-234-5678")))
         self.ok(self.bn.post(f"/api/customers/{k['id']}/rx", json=dict(r="-1.00", l="-1.25", pd="62")))
-        self.assertEqual(self.spo.get("/api/customers?q=0812345678").json()[0]["id"], k["id"])
+        self.assertEqual(self.bn.get("/api/customers?q=0812345678").json()[0]["id"], k["id"])
         self.ok(self.bn.post("/api/jobs", json=dict(customer_id=k["id"], price="2000", deposit="500", r="-1.00")))
         self.ok(self.bn.post("/api/stock/count", json=dict(lot_id=self.lot, counted="50"))); self.assertEqual(self.stock(self.bn), 50)
         s = self.ok(self.bn.post("/api/sales", json=self.sale(tax=True) | {"lines": [dict(lot_id=self.lot, price=1000, qty=1, description="=1+1")]}))

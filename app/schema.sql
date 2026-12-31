@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS sales(
   receipt_no TEXT, receipt_date TEXT, tax_no TEXT, tax_date TEXT, remitted TEXT,
   created_at TEXT NOT NULL, created_by INTEGER REFERENCES users(id), client_token TEXT UNIQUE,
   UNIQUE(branch_id,doc_no), UNIQUE(branch_id,receipt_no), UNIQUE(branch_id,tax_no));
+CREATE INDEX IF NOT EXISTS ix_sales_cust ON sales(customer_id);
 CREATE INDEX IF NOT EXISTS ix_sales_date ON sales(branch_id,sale_date);
 CREATE TABLE IF NOT EXISTS sale_lines(
   id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id), line_no INTEGER NOT NULL,

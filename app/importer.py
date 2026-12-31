@@ -77,8 +77,8 @@ def run(path, branch_code, sales_only=False):
                 while c.execute("SELECT 1 FROM customers WHERE code=?", [code]).fetchone():
                     code, k = f"{pre}-{k}", k + 1
                 note(f"รหัสลูกค้า {key} ซ้ำ (แถว {n}) เก็บเป็น {code}")
-            cid = c.execute(f"INSERT INTO customers(code,{','.join(CUST)}) VALUES(?{',?' * len(CUST)})",
-                            [code, first or last, last if first else "", *[norm(v) for v in r[3:9]], "", ""]).lastrowid
+            cid = c.execute(f"INSERT INTO customers(branch_id,code,{','.join(CUST)}) VALUES(?,?{',?' * len(CUST)})",
+                            [bid, code, first or last, last if first else "", *[norm(v) for v in r[3:9]], "", ""]).lastrowid
             cmap.setdefault(key, cid)
             made += 1
             for g in range(4):  # 4 ชุดคอลัมน์ J:X, Y:AM, AN:BB, BC:BQ
