@@ -1,0 +1,24 @@
+{% extends 'base.html' %}{% block title %}ขายสินค้า{% endblock %}{% block main %}
+<div class="bar"><h1>{% if init.edit %}แก้ไขบิล {{ init.doc }}{% else %}ขายสินค้า{% endif %}</h1>{% if init.edit %}<a class="btn" href="/sales/{{ init.edit }}">ไม่แก้แล้ว กลับไปดูบิล</a>{% endif %}</div>
+<div class="sell"><div>
+<div class="card"><h2 class="step"><i>1</i> ใครซื้อ</h2><div class="bar" style="margin:0;align-items:center"><div id="cust" style="flex:1 1 230px">ยังไม่ได้เลือกลูกค้า</div><div style="flex:1 1 280px"><input id="csearch" placeholder="ค้นหาชื่อ หรือเบอร์โทร" aria-label="ค้นหาลูกค้า"></div><button class="btn" id="bnew" type="button">+ ลูกค้าใหม่</button></div>
+<div class="sm" style="margin-top:6px"><span id="walk">ลูกค้าไม่บอกชื่อ ข้ามไปข้อ 2 ได้เลย</span> <a id="custlink" target="_blank" hidden>ดูประวัติและค่าสายตา</a></div></div>
+<div class="card"><h2 class="step"><i>2</i> ซื้ออะไร</h2><input id="code" placeholder="ยิงบาร์โค้ด หรือพิมพ์ชื่อสินค้า" aria-label="ค้นหาสินค้า">
+<div class="quick"><span class="mut sm">เพิ่มเข้าบิล:</span><button class="btn s" id="qown">ลูกค้านำกรอบมาเอง</button><button class="btn s" id="qrx">จดค่าสายตา</button><button class="btn s" id="qdep">รับเงินมัดจำ</button><button class="btn s" id="qdep2">หักเงินมัดจำที่จ่ายแล้ว</button></div>
+<div id="lines"></div><div id="empty"><b>ยังไม่มีสินค้าในบิล</b>ยิงบาร์โค้ด หรือพิมพ์ชื่อในช่องด้านบนแล้วเลือกจากรายการ</div>
+<label class="c sm" id="multiwrap"><input type="checkbox" id="multi"> บิลนี้ซื้อให้หลายคน (ระบุลูกค้าแยกแต่ละรายการ)</label></div></div>
+<div class="card pay"><h2 class="step"><i>3</i> รับเงิน</h2>
+<div id="sums"><dl style="grid-template-columns:1fr auto"><dt>ราคารวม</dt><dd class="n" id="gross"></dd><dt>ส่วนลด</dt><dd class="n" id="dis"></dd></dl></div><div>ลูกค้าต้องจ่าย</div><div class="tot" id="total">0.00</div>
+<section><b>จ่ายด้วยอะไร</b><div class="seg">{% for k,v in METHODS.items() %}<button type="button" data-m="{{ k }}">{{ v }}</button>{% endfor %}<button type="button" id="split">จ่ายหลายแบบ</button></div>
+<label class="f" id="cardbox" hidden>เลข 4 ตัวท้ายบนบัตร<input id="card4" maxlength="4" inputmode="numeric"></label>
+<div id="cashbox"><label class="f">ลูกค้าให้เงินมา (ไม่กรอกก็ได้ ใช้คิดเงินทอน)<input id="got" class="n" inputmode="decimal"></label><div class="give" id="give"></div><b id="change"></b></div>
+<div id="splitbox" hidden><div id="splitrows"></div><button class="btn s" type="button" id="addsplit">+ เพิ่มอีกแบบ</button> <b id="left"></b></div></section>
+<section {% if init.edit %}hidden{% endif %}><b>ลูกค้าขอใบเสร็จไหม</b><label class="c"><input type="radio" name="doc" value="" checked> ไม่ขอ</label><label class="c"><input type="radio" name="doc" value="receipt"> ใบเสร็จรับเงิน / ใบกำกับภาษี <span class="mut sm">(ใส่ชื่อที่อยู่)</span></label><label class="c"><input type="radio" name="doc" value="tax"> ใบกำกับภาษีอย่างย่อ</label></section>
+<section>{% if u.owner %}<label class="f">วันที่ขาย<input type="date" id="date" value="{{ today }}" max="{{ today }}"></label>{% else %}<input type="hidden" id="date" value="{{ today }}">วันที่ขาย {{ (init.date or today)|thdate }}{% endif %}</section>
+<div class="payend"><ul id="need" aria-live="polite"></ul><button class="btn p" id="save">{{ 'บันทึกที่แก้ไข' if init.edit else 'รับเงินแล้ว บันทึกบิล' }}</button></div></div></div>
+<template id="msel"><select aria-label="วิธีชำระเงิน">{% for k,v in METHODS.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select></template>
+<dialog id="newcust"><h2>ลูกค้าใหม่</h2><form>{% include '_cust.html' %}<div class="acts"><button class="btn" type="button" onclick="this.closest('dialog').close()">ปิด</button><button class="btn p">บันทึกลูกค้า</button></div></form></dialog>
+<dialog id="done"><h2>บันทึกเรียบร้อย</h2><div>เลขที่บิล <b id="dno"></b></div><div class="tot" id="dtot" style="text-align:left"></div><b id="dchange" style="font-size:22px"></b><div class="bar" id="dl" style="margin:16px 0"></div><div class="acts"><a class="btn" href="/">กลับหน้าแรก</a><button class="btn p" autofocus onclick="location.href='/sell'">ขายคนต่อไป</button></div></dialog>
+<script type="application/json" id="init">{{ init|tojson }}</script>{% endblock %}
+{% block help %}<ol class="how"><li><b>ใครซื้อ:</b> ค้นหาชื่อหรือเบอร์โทร ถ้าลูกค้าไม่บอกชื่อ ข้ามได้เลย</li><li><b>ซื้ออะไร:</b> ยิงบาร์โค้ด หรือพิมพ์ชื่อสินค้าแล้วเลือก แก้ราคาและจำนวนได้ ส่วนลดใส่เป็นบาท (100) หรือเปอร์เซ็นต์ (50%)</li><li><b>รับเงิน:</b> เลือกวิธีจ่าย และเลือกว่าลูกค้าขอใบเสร็จไหม</li><li>กด <b>รับเงินแล้ว บันทึกบิล</b> ถ้ายังขาดอะไร จะมีข้อความสีแดงบอกเหนือปุ่ม</li></ol><p>กดผิดไม่ต้องกังวล แก้ไขหรือยกเลิกบิลได้ที่ "บิลที่ขายแล้ว" แต่ถ้าออกใบเสร็จแล้วต้องยกเลิกบิลแล้วขายใหม่</p><p class="mut sm">ปุ่มลัด: F2 ไปช่องสินค้า, F9 บันทึก</p>{% endblock %}
+{% block js %}<script src="/static/sell.js?{{ ver }}"></script>{% endblock %}
