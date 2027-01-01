@@ -1,11 +1,51 @@
-{% extends '_print.html' %}{% set title={'sale':'ใบขายสินค้า','receipt':'ใบเสร็จรับเงิน / ใบกำกับภาษี','tax':'ใบกำกับภาษีอย่างย่อ'}[kind] %}{% set vat=kind!='sale' %}{% block title %}{{ title }} {{ s.doc_no if s else '' }}{% endblock %}{% block main %}<div class="sheet">
-{% for copy in (['ต้นฉบับ','สำเนา'] if kind!='tax' else ['']) %}<section class="half">{% if s and s.status=='void' %}<div class="vo">ยกเลิก</div>{% endif %}
-<div class="hd"><img src="/static/logo.png" alt=""><p>{{ b.company }}{% if b.tax_branch %} สาขา {{ b.tax_branch }}{% endif %}
+{# ใบขาย / ใบเสร็จ / ใบกำกับภาษีแบบย่อ ตามแบบชีต 003, 004 และ "ใบกำกับภาษีแบบย่อ" ; ตัวเลขทั้งหมดเป็น mm บน A4 วัดจากมุมซ้ายบนของเอกสารแต่ละใบ (f = ขนาดตัวอักษรเทียบกับ Excel) #}
+{% set G={
+'sale':{'t':'ใบขายสินค้า','half':1,'f':0.68,'x':20.15,'cols':[15.3,76.6,12.4,15.2,15.2,15.4,19.6],'foot':[91.9,42.8,35],'top':49.4,'th':8.1,'body':48.1,'row':5.2,'fh':7.1,
+ 'logo':[21.4,12,39],'co':[67.4,11.2,3.56],'ti':[20.1,12.6,13.2],'k':40.2,'v':170.3,'r1':20,'r2':36.6,'cu':[20.8,29.6],'ad':[22.2,36.1],'pk':160.5,'pv':50.7,'pay':114,'note':121,'wm':[58,62,0]},
+'receipt':{'t':'ใบเสร็จรับเงิน / ใบกำกับภาษี','half':1,'f':0.752,'x':10.65,'cols':[12.1,91.35,13.85,16.7,16.6,13.85,24.25],'foot':[103.45,47.15,38.1],'top':48.6,'th':8.6,'body':52.2,'row':5.67,'fh':7.75,
+ 'logo':[8.1,10,45],'co':[52,10.1,3.89],'ti':[10.5,11.5,14.6],'k':35.4,'v':177.5,'r1':29.8,'r2':37.2,'cu':[11.4,29.7],'ad':[12.85,36.8],'pk':173.8,'pv':37.2,'pay':118.5,'note':126,'sign':134.6,'wm':[74,68.4,-15]},
+'tax':{'t':'ใบเสร็จรับเงิน / ใบกำกับภาษี','half':0,'f':0.757,'x':12.45,'cols':[11.87,121.16,16.54,35.51],'foot':[102.6,46.97,35.51],'top':49.1,'th':8.7,'body':197.7,'row':5.607,'fh':7.7,
+ 'logo':[10.1,10.9,44.5],'co':[53.4,10.9,3.89],'ti':[12.2,12.4,14.7],'k':34.8,'v':176.9,'r1':30.6,'r2':37.9,'cu':[13.1,31.4],'ad':[13.1,37.4],'pk':172.3,'pv':39,'pay':264.7,'note':272,'wm':[0,0,0]}
+}[kind] %}{% set vat=kind!='sale' %}{% set w=G.cols|sum %}{% set no={'sale':s.doc_no,'receipt':s.receipt_no,'tax':s.tax_no}[kind] if s else '' %}{% set day={'sale':s.sale_date,'receipt':s.receipt_date,'tax':s.tax_date}[kind] if s else '' %}{% set v=((s.total*b.vat_rate/(100+b.vat_rate))|round|int) if s and vat else 0 %}
+<!doctype html><html lang="th"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>{{ G.t }} {{ no }}</title><style>
+/* ใช้ฟอนต์เดียวกับ Excel ถ้าเครื่องมี ; ไม่มีก็ใช้ Leelawadee UI ย่อให้ตัวเท่ากัน */
+@font-face{font-family:F;src:local("CordiaUPC"),local("Cordia New")}@font-face{font-family:F;font-weight:700;src:local("CordiaUPC Bold"),local("Cordia New Bold")}
+@font-face{font-family:G;src:local("Leelawadee UI"),local("Tahoma");size-adjust:66%}@font-face{font-family:G;font-weight:700;src:local("Leelawadee UI Bold"),local("Tahoma Bold");size-adjust:66%}
+@page{size:A4 portrait;margin:0}*{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+body{margin:0;background:#ddd;color:#000;font:{{ 16*G.f }}pt/1.2 F,G,sans-serif}
+.sheet{position:relative;width:210mm;height:297mm;margin:12px auto;background:#fff;overflow:hidden;break-after:page}.sheet:last-child{break-after:auto}
+.doc{position:absolute;left:0;top:0;width:210mm;height:{{ 148.5 if G.half else 297 }}mm;isolation:isolate}.doc+.doc{top:148.5mm}
+.doc>*{position:absolute;margin:0}
+.logo{left:{{ G.logo[0] }}mm;top:{{ G.logo[1] }}mm;width:{{ G.logo[2] }}mm}.co{left:{{ G.co[0] }}mm;top:{{ G.co[1] }}mm;font-size:{{ 10*G.f }}pt;line-height:{{ G.co[2] }}mm;white-space:pre}
+.ti{right:{{ G.ti[0] }}mm;top:{{ G.ti[1] }}mm;font:700 {{ G.ti[2] }}pt/1.3 Tahoma,"Leelawadee UI",sans-serif;white-space:nowrap}
+.k{right:{{ G.k }}mm;font-size:{{ 18*G.f }}pt;font-weight:700;white-space:nowrap}.v{left:{{ G.v }}mm;width:20mm;text-align:center;font-size:{{ 18*G.f }}pt;white-space:nowrap}.r1{top:{{ G.r1 }}mm}.r2{top:{{ G.r2 }}mm}
+/* padding-top กันวรรณยุกต์ถูกตัด */
+.cu,.ad{padding-top:2mm;overflow:hidden}.cu{left:{{ G.cu[0] }}mm;top:{{ G.cu[1]-2 }}mm;width:128mm;white-space:nowrap}.ad{left:{{ G.ad[0] }}mm;top:{{ G.ad[1]-2 }}mm;width:{{ 128 if kind=='sale' else 134 }}mm;max-height:{{ G.top-G.ad[1]+1.3 }}mm}
+table{left:{{ G.x }}mm;width:{{ w }}mm;border-collapse:collapse;table-layout:fixed}td,th{border:.28mm solid #808080;padding:0}
+.main{top:{{ G.top }}mm}th{height:{{ G.th }}mm;background:#d9d9d9;font-weight:700;white-space:nowrap}.main td{height:{{ G.body }}mm}
+.foot{top:{{ G.top+G.th+G.body }}mm}.foot td{height:{{ G.fh }}mm;font-weight:700;text-align:center;white-space:nowrap}.foot .g{background:#d9d9d9}.foot .o{border:0}
+.foot .b{font-size:{{ 20*G.f }}pt;line-height:1;padding-top:{{ 1 if kind=='sale' else 0.6 }}mm}.foot .m{text-align:right;padding-right:1.8mm}.foot .m.z{padding-right:5mm}
+.ln{left:{{ G.x }}mm;top:{{ G.top+G.th+0.4 }}mm;width:{{ w }}mm;font-size:{{ 14*G.f }}pt;line-height:{{ G.row }}mm}.ln div{display:grid;grid-template-columns:{% for c in G.cols %}{{ c }}mm {% endfor %}}
+.ln span{text-align:right;padding-right:1.3mm;white-space:nowrap}.ln span.z{padding-right:3.7mm}.ln span:nth-child(1){text-align:center;padding:0}.ln span:nth-child(2){text-align:left;padding:0 .6mm;white-space:normal;overflow-wrap:anywhere}
+.pk{right:{{ G.pk }}mm;font-weight:700;white-space:nowrap}.pv{left:{{ G.pv }}mm;font-weight:700;white-space:nowrap}.s14{font-size:{{ 14*G.f }}pt}
+.copy{left:{{ G.wm[0] }}mm;top:{{ G.wm[1] }}mm;z-index:-1;font:700 66pt/1.5 Tahoma,"Leelawadee UI",sans-serif;color:#ffe1e1;transform:rotate({{ G.wm[2] }}deg)}.vo{inset:0;display:grid;place-items:center;font:700 80px Tahoma,sans-serif;color:#c003;transform:rotate(-18deg)}
+.pg{right:{{ G.x }}mm;top:5mm;font-size:{{ 14*G.f }}pt}
+.tb{text-align:center;padding:10px;font:15px "Leelawadee UI",Tahoma,sans-serif}.tb button{font:inherit;padding:7px 20px}
+@media print{body{background:#fff}.sheet{margin:0}.tb{display:none}}</style></head><body><div class="tb"><button onclick="print()">พิมพ์</button> กระดาษ A4 ตั้งขนาดเป็น 100%</div>
+{% macro m(v) %}<span{% if not v %} class="z"{% endif %}>{{ v|baht if v else '-' }}</span>{% endmacro %}
+{% macro sum(label,v,show,grey) %}<td class="b {{ 'g' if grey }}">{{ label }}</td><td class="b m {{ 'g' if grey }} {{ 'z' if show and not v }}">{% if show %}{{ v|baht if v else '-' }}{% endif %}</td>{% endmacro %}
+{% for rows,left in pages %}{% set n=loop.index %}{% set last=s and loop.last %}<div class="sheet">{% for copy in ((0,1) if G.half else (0,)) %}<section class="doc">{% if copy %}<div class="copy">สำเนา</div>{% endif %}
+<img class="logo" src="/static/logo.png" alt=""><p class="co">{{ b.company }}{% if b.tax_branch %} สาขา {{ b.tax_branch }}{% endif %}
 {{ b.address }}
-โทรศัพท์ : {{ b.phone }}  TaxID : {{ b.tax_id }}</p><div class="ti">{{ title }}<small>{{ copy }}</small></div></div>
-<div class="meta"><div>ลูกค้า : {{ cust|custname if cust else '' }}<br>ที่อยู่ : {{ cust|custaddr if cust else '' }}</div><div>เลขที่ : {% if s %}{{ {'sale':s.doc_no,'receipt':s.receipt_no,'tax':s.tax_no}[kind] }}{% endif %}<br>วันที่ : {% if s %}{{ {'sale':s.sale_date,'receipt':s.receipt_date,'tax':s.tax_date}[kind]|thdate }}{% if vat %}<br>อ้างอิงบิล : {{ s.doc_no }}{% endif %}{% endif %}</div></div>
-<table><thead><tr><th>ลำดับ</th><th>รายละเอียด</th><th>จำนวน</th>{% if kind!='tax' %}<th>ราคาขาย</th><th>จำนวนเงิน</th><th>ส่วนลด</th>{% endif %}<th>จำนวนเงินสุทธิ</th></tr></thead><tbody>
-{% for x in lines %}<tr><td class="n">{{ x.line_no }}</td><td>{{ x.description }}</td><td class="n">{{ x.qty }}</td>{% if kind!='tax' %}<td class="n">{{ x.price|baht }}</td><td class="n">{{ (x.price*x.qty)|baht }}</td><td class="n">{{ x.discount|baht }}</td>{% endif %}<td class="n">{{ x.net|baht }}</td></tr>{% endfor %}
-{% for i in range([9-(lines|length),0]|max) %}<tr>{% for _ in range(3 if kind=='tax' else 6) %}<td></td>{% endfor %}<td></td></tr>{% endfor %}</tbody></table>
-<div class="ft"><div>{% if s %}***{{ s.total|bahttext }}***{% endif %}<br>ชำระค่าสินค้า : {% if s %}{{ s.pays|pay or 'อื่นๆ' }}{% endif %}<br>หมายเหตุ :</div><div class="sum"><div><b>รวมเงินทั้งสิ้น</b><b>{{ s.total|baht if s else '' }}</b></div>{% if vat %}{% set v=((s.total*b.vat_rate/(100+b.vat_rate))|round|int) if s else 0 %}<div>ภาษีมูลค่าเพิ่ม {{ b.vat_rate }}%<span>{{ v|baht if s else '' }}</span></div><div>รวมเงิน (ก่อน VAT)<span>{{ (s.total-v)|baht if s else '' }}</span></div>{% endif %}</div></div>
-<div class="sig"><span>ผู้รับเงิน ..........................................</span><span>ผู้รับสินค้า ..........................................</span></div></section>{% endfor %}</div>{% endblock %}
+โทรศัพท์ : {{ b.phone }}
+TaxID : {{ b.tax_id }}</p><div class="ti">{{ G.t }}</div>
+<div class="k r1">เลขที่ :</div><div class="v r1">{{ no }}</div><div class="k r2">วันที่ :</div><div class="v r2">{{ (day|thdate).replace('/',' ') if day else '' }}</div>
+<div class="cu">ลูกค้า : {{ cust|custname if cust else '' }}</div><div class="ad">ที่อยู่ : {{ cust|custaddr if cust else '' }}</div>
+<table class="main"><colgroup>{% for c in G.cols %}<col style="width:{{ c }}mm">{% endfor %}</colgroup><tr>{% for t in (['ลำดับ','รายละเอียด','จำนวน']+([] if kind=='tax' else ['ราคาขาย','จำนวนเงิน','ส่วนลด'])+['จำนวนเงินสุทธิ']) %}<th>{{ t }}</th>{% endfor %}</tr><tr>{% for _ in G.cols %}<td></td>{% endfor %}</tr></table>
+<table class="foot"><colgroup>{% for c in G.foot %}<col style="width:{{ c }}mm">{% endfor %}</colgroup>
+<tr><td class="g">{% if last %}***{{ s.total|bahttext }}***{% elif s %}มีต่อหน้าถัดไป{% endif %}</td>{{ sum('รวมเงินทั้งสิ้น',s.total if s else 0,last,1) }}</tr>
+{% if vat %}<tr><td class="o"></td>{{ sum('ภาษีมูลค่าเพิ่ม',v,last,0) }}</tr><tr><td class="o"></td>{{ sum('รวมเงิน (ก่อนVAT)',s.total-v if s else 0,last,1) }}</tr>{% endif %}</table>
+<div class="ln">{% for x in rows %}<div><span>{{ x.line_no }}</span><span>{{ x.description }}</span>{% if kind=='tax' %}<span>{{ '{:,.2f}'.format(x.qty) }}</span>{% else %}<span>{{ '{:,}'.format(x.qty) }}</span>{{ m(x.price) }}{{ m(x.price*x.qty) }}{{ m(x.discount) }}{% endif %}{{ m(x.net) }}</div>{% endfor %}{% if kind=='tax' %}{% for i in range(left) %}<div><span>{{ (rows[-1].line_no if rows else 0)+i+1 }}</span></div>{% endfor %}{% endif %}</div>
+<div class="pk s14" style="top:{{ G.pay }}mm">ชำระค่าสินค้า :</div><div class="pv" style="top:{{ G.pay-0.4 }}mm">{% if s %}{{ s.pays|pay or 'อื่นๆ' }}{% endif %}</div><div class="pk" style="top:{{ G.note }}mm">หมายเหตุ :</div>
+{% if G.sign and not copy %}<div class="pk s14" style="top:{{ G.sign }}mm">ผู้รับเงิน :</div>{% endif %}
+{% if pages|length>1 %}<div class="pg">หน้า {{ n }}/{{ pages|length }}</div>{% endif %}{% if s and s.status=='void' %}<div class="vo">ยกเลิก</div>{% endif %}</section>{% endfor %}</div>{% endfor %}</body></html>

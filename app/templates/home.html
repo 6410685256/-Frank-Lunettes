@@ -1,11 +1,11 @@
 {% extends 'base.html' %}{% block title %}หน้าแรก{% endblock %}{% block main %}
 <div class="bar"><h1>สวัสดี {{ u.name }} วันนี้จะทำอะไร?</h1></div>
 {% if noaddr or nostaff %}<div class="card todo"><h2>เตรียมร้านให้พร้อมก่อนขายจริง</h2>
-{% if nostaff %}<a href="/settings#staff"><b>เพิ่มบัญชีพนักงาน</b><span>ให้แต่ละคนมีชื่อผู้ใช้ของตัวเอง จะได้รู้ว่าใครขาย</span></a>{% endif %}
+{% for b in nostaff %}<a href="/settings#staff"><b>สร้างบัญชีเจ้าหน้าที่สาขา {{ b.name }}</b><span>เจ้าหน้าที่จะเห็นเฉพาะข้อมูลของสาขา {{ b.name }}</span></a>{% endfor %}
 {% for b in noaddr %}<a href="/settings"><b>กรอกที่อยู่และเลขสาขาภาษีของสาขา {{ b.name }}</b><span>ถ้ายังไม่กรอก สาขานี้จะออกใบเสร็จไม่ได้</span></a>{% endfor %}</div>{% endif %}
-<div class="home"><a class="big" href="/sell"><b>เริ่มขายสินค้า</b><span>ยิงบาร์โค้ด รับเงิน พิมพ์ใบเสร็จ</span></a>
+<div class="home"><a class="big w" href="/sell"><b>เริ่มขายสินค้า</b><span>ยิงบาร์โค้ด รับเงิน พิมพ์ใบเสร็จ</span></a>
 <div class="day"><span>ขายวันนี้ สาขา {{ u.branch_name }}</span><b>{{ day.t|baht }} บาท</b><a href="/sales?d1={{ today }}&d2={{ today }}{% if u.owner %}&branch={{ u.branch_id }}{% endif %}">{{ day.n }} บิล ดูรายการ</a></div></div>
-{% if u.owner %}<div class="card tw"><h2>ยอดขายวันนี้ทุกสาขา</h2><table><thead><tr><th>สาขา</th><th class="n">บิล</th><th class="n">ยอดขาย</th></tr></thead><tbody>{% for b in every %}<tr><td><a href="/reports?d1={{ today }}&d2={{ today }}&branch={{ b.id }}">{{ b.name }}</a></td><td class="n">{{ b.n }}</td><td class="n">{{ b.t|baht }}</td></tr>{% endfor %}</tbody><tfoot><tr><td><a href="/reports?d1={{ today }}&d2={{ today }}&branch=0">รวมทุกสาขา</a></td><td class="n">{{ every|sum(attribute='n') }}</td><td class="n">{{ every|sum(attribute='t')|baht }}</td></tr></tfoot></table></div>{% endif %}
+{% if u.owner %}<div class="card tw"><h2>ยอดขายวันนี้ทุกสาขา</h2><table><thead><tr><th>สาขา</th><th class="n">บิล</th><th class="n">ยอดขาย</th></tr></thead><tbody>{% for b in every %}<tr><td><a href="/reports?d1={{ today }}&d2={{ today }}&branch={{ b.id }}">{{ b.name }}</a>{% if seen[b.id] %} <span class="mut sm">ข้อมูลถึง {{ seen[b.id]|thdate }} {{ seen[b.id][11:16] }}</span>{% endif %}</td><td class="n">{{ b.n }}</td><td class="n">{{ b.t|baht }}</td></tr>{% endfor %}</tbody><tfoot><tr><td><a href="/reports?d1={{ today }}&d2={{ today }}&branch=0">รวมทุกสาขา</a></td><td class="n">{{ every|sum(attribute='n') }}</td><td class="n">{{ every|sum(attribute='t')|baht }}</td></tr></tfoot></table></div>{% endif %}
 {% if incoming or ready or late %}<div class="card todo"><h2>งานที่รออยู่</h2>
 {% if incoming %}<a href="/transfers"><b>มีของส่งมาจากอีกสาขา {{ incoming }} รายการ</b><span>นับของให้ครบ แล้วกดรับของ</span></a>{% endif %}
 {% if late %}<a href="/jobs"><b>งานตัดแว่นถึงกำหนดแล้ว {{ late }} งาน</b><span>ยังอยู่ในสถานะรอสินค้า</span></a>{% endif %}

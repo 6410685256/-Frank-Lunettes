@@ -1,12 +1,13 @@
 """นำเข้าไฟล์ Excel เดิม:  python -m app.importer "ยอดขาย12-2569.xlsx" --branch BN
    --sales-only  นำเข้าเฉพาะบิลย้อนหลังของเดือนอื่น โดยไม่กระทบสต็อก"""
-import argparse, json, re, sys, warnings
+import argparse, io, json, re, sys, warnings
 from collections import defaultdict
 from datetime import datetime
+from pathlib import Path
 import openpyxl
-from . import db
+from . import db, sync
 from .db import norm, now
-from .services import CUST, RX
+from .services import CUST, RX, _free_sale_id
 
 P, C, S = "000-รายการสินค้า", "001-ประวัติลูกค้า", "002-รายการขาย"
 FIX = {"คอลแทคเลนส์": "คอนแทคเลนส์", "optical": "OPTICAL"}
@@ -37,24 +38,44 @@ def text(v):
     return "" if v.startswith("#N/A") or v.startswith("#VALUE") else v
 
 
+def columns(ws):
+    """ตำแหน่งคอลัมน์ที่แต่ละสาขาวางสลับกัน ดูจากหัวตาราง ; ไม่เจอหัว = ตำแหน่งของไฟล์บางนา"""
+    ws.reset_dimensions()
+    return [norm(v) for v in next(ws.iter_rows(min_row=1, max_row=1, values_only=True))]
+
+
+def gift_amount(rows):
+    """บิลที่จ่ายด้วยบัตรของขวัญบางส่วน: ช่อง Gift Card พิมพ์เป็นยอดเงินของทั้งบิล"""
+    return next((money(r[15]) for _, r in rows if num(r[15])), 0)
+
+
 def run(path, branch_code, sales_only=False):
     warnings.simplefilter("ignore")
     db.init()
     rep = {"notes": []}
     note = rep["notes"].append
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    raw = Path(path).read_bytes()  # อ่านเข้าหน่วยความจำ ไม่เปิดไฟล์ค้างไว้
+    wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
     if missing := [n for n in (P, C, S) if n not in wb.sheetnames]:
         raise db.AppError("ไฟล์นี้ไม่มีชีต " + ", ".join(missing))
     sheets = {n: list(read(wb[n])) for n in (P, C, S)}
+    hs, hc = columns(wb[S]), columns(wb[C])
+    i_cost = hs.index("ต้นทุน") if "ต้นทุน" in hs else 25
+    i_note = hs.index("หมายเหตุ") if "หมายเหตุ" in hs else 26
+    type_first = "Type" in hc and hc.index("Type") == 11  # SPO วาง Type ก่อนวันที่
     # ช่อง "ขาย" (D) ที่เป็นสูตร = ยอดขายเดือนนี้ ซึ่งจะถูกหักจากบิลอยู่แล้ว ; ที่พิมพ์มือ = ถือเป็นยอดหักถาวร
-    ws = openpyxl.load_workbook(path, read_only=True)[P]
-    auto_sold = {n for n, r in read(ws) if str(r[3] or "").startswith("=")}
+    auto_sold = set()
+    if not sales_only:
+        ws = openpyxl.load_workbook(io.BytesIO(raw), read_only=True)[P]
+        auto_sold = {n for n, r in read(ws) if str(r[3] or "").startswith("=")}
     c = db.connect()
     with db.tx(c):
         b = c.execute("SELECT * FROM branches WHERE code=?", [branch_code]).fetchone()
         if not b:
             raise db.AppError(f"ไม่พบสาขา {branch_code}")
         bid = b["id"]
+        sync.hub_only(c)
+        sync.guard(c, bid)
         if not sales_only and c.execute("SELECT 1 FROM stock_moves WHERE branch_id=? AND kind='import'", [bid]).fetchone():
             raise db.AppError("สาขานี้เคยนำเข้าสต็อกแล้ว ให้เลือกเอาเฉพาะบิล")
 
@@ -77,12 +98,14 @@ def run(path, branch_code, sales_only=False):
                 while c.execute("SELECT 1 FROM customers WHERE code=?", [code]).fetchone():
                     code, k = f"{pre}-{k}", k + 1
                 note(f"รหัสลูกค้า {key} ซ้ำ (แถว {n}) เก็บเป็น {code}")
-            cid = c.execute(f"INSERT INTO customers(branch_id,code,{','.join(CUST)}) VALUES(?,?{',?' * len(CUST)})",
-                            [bid, code, first or last, last if first else "", *[norm(v) for v in r[3:9]], "", ""]).lastrowid
+            cid = c.execute(f"INSERT INTO customers(id,branch_id,code,{','.join(CUST)}) VALUES(?,?,?{',?' * len(CUST)})",
+                            [sync.new_id(c, "customers"), bid, code, first or last, last if first else "", *[norm(v) for v in r[3:9]], "", ""]).lastrowid
             cmap.setdefault(key, cid)
             made += 1
             for g in range(4):  # 4 ชุดคอลัมน์ J:X, Y:AM, AN:BB, BC:BQ
                 x = r[9 + g * 15: 24 + g * 15]
+                if type_first:
+                    x[2], x[3] = x[3], x[2]
                 d = x[2]
                 x = [norm(v) for v in x]
                 if isinstance(d, datetime):
@@ -125,12 +148,12 @@ def run(path, branch_code, sales_only=False):
             if qty and not sales_only and k not in ("OTHER", "DEPOSIT"):
                 extra = [norm(v) for v in r[16:20]]
                 box = next((x for x in extra + [norm(r[15])] if re.fullmatch(r"[A-Za-z]{1,3}-\d+", x)), "")
-                c.execute("INSERT INTO stock_moves(branch_id,lot_id,qty,kind,unit_cost,ref,box,note,at,by_name) VALUES(?,?,?,'import',?,?,?,?,?,?)",
-                    [bid, lid, int(qty), cost, norm(r[15]), box, norm(r[14]) + "".join(f" | {x}" for x in extra if x and x != box) + f" [แถว {n}]", now(), ""])
+                c.execute("INSERT INTO stock_moves(id,branch_id,lot_id,qty,kind,unit_cost,ref,box,note,at,by_name) VALUES(?,?,?,?,'import',?,?,?,?,?,?)",
+                    [sync.new_id(c, "stock_moves"), bid, lid, int(qty), cost, norm(r[15]), box, norm(r[14]) + "".join(f" | {x}" for x in extra if x and x != box) + f" [แถว {n}]", now(), ""])
                 moves += 1
         for pid, price in latest.items():
-            if not sales_only:
-                c.execute("UPDATE products SET list_price=? WHERE id=?", [price, pid])
+            # ราคาใช้ร่วมกันทุกสาขา: ใส่ให้เฉพาะสินค้าที่ยังไม่มีราคา ไม่ทับราคาที่ตั้งไว้แล้ว
+            c.execute("UPDATE products SET list_price=? WHERE id=? AND list_price=0", [price, pid])
         rep["stock_rows_where_typed_balance_was_used"] = odd
         rep["products"], rep["moves"] = len(pmap), moves
         rep["lots_with_mixed_cost"] = sum(len(v) > 1 for v in costs.values())
@@ -145,6 +168,7 @@ def run(path, branch_code, sales_only=False):
             if c.execute("SELECT 1 FROM sales WHERE branch_id=? AND doc_no=?", [bid, doc]).fetchone():
                 skipped += 1
                 continue
+            gift = gift_amount(rows)
             out, pays, day = [], {}, str(int(num(rows[0][1][17])))
             day = f"{day[:4]}-{day[4:6]}-{day[6:8]}"
             for n, r in rows:
@@ -159,32 +183,42 @@ def run(path, branch_code, sales_only=False):
                     lid = f["id"] if f else lot_id(pid, lot, 0)
                     note(f"บิล {doc} แถว {n}: ไม่มี Lot '{lot}' ของ {norm(r[5])} ใช้ Lot '{f['lot'] if f else lot}' แทน")
                 cost = c.execute("SELECT cost FROM lots WHERE id=?", [lid]).fetchone()[0]
-                if num(r[25]) is not None and qty:
-                    cost = money(num(r[25]) / qty)
+                if num(r[i_cost]) is not None and qty:
+                    cost = money(num(r[i_cost]) / qty)
                 cid = cmap.get(norm(r[1]))
                 if not cid:
                     note(f"บิล {doc} แถว {n}: ไม่พบลูกค้า {r[1]} ใช้ลูกค้าทั่วไปแทน")
                     cid = cmap["900001"]
                 net = price * qty - disc
-                out.append((cid, lid, text(r[6]) or norm(r[5]), price, qty, disc, net, cost, norm(r[24]), norm(r[26]), pid))
+                out.append((cid, lid, text(r[6]) or norm(r[5]), price, qty, disc, net, cost, norm(r[24]), norm(r[i_note]), pid))
                 m = next((m for m, i in (("cash", 12), ("transfer", 13), ("card", 14), ("gift", 15)) if norm(r[i])), "other")
-                amt, card = pays.get(m, (0, ""))
-                pays[m] = (amt + net, card or (norm(r[14])[-4:] if m == "card" else ""))
+                k = m, norm(r[14])[-4:] if m == "card" else ""  # บิลเดียวจ่ายสองบัตรได้
+                pays[k] = pays.get(k, 0) + net
+                if m == "cash" and norm(r[14]):
+                    note(f"บิล {doc} แถว {n}: ลงทั้งเงินสดและบัตร {norm(r[14])} ไม่บอกยอดแยก บันทึกเป็นเงินสดทั้งหมด")
             tot = sum(x[6] for x in out)
+            if gift:
+                k = max((k for k in pays if k[0] != "gift"), key=lambda k: pays[k], default=None)
+                if k and gift <= pays[k]:
+                    pays[k] -= gift
+                    pays["gift", ""] = pays.get(("gift", ""), 0) + gift
+                else:
+                    note(f"บิล {doc}: ยอดบัตรของขวัญ {gift / 100:,.2f} ไม่ตรงกับยอดบิล ตรวจวิธีจ่ายเงินอีกครั้ง")
             rc = next((norm(r[16]) for _, r in rows if norm(r[16])), None)
             tax = next((norm(r[21]) for _, r in rows if norm(r[21])), None)
-            sid = c.execute("""INSERT INTO sales(branch_id,doc_no,sale_date,customer_id,total,receipt_no,receipt_date,tax_no,tax_date,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?)""", [bid, doc, day, out[0][0], tot, rc, rc and day, tax, tax and day, now()]).lastrowid
+            sent = any(norm(r[18]) for _, r in rows) and day
+            sid = c.execute("""INSERT INTO sales(id,branch_id,doc_no,sale_date,customer_id,total,receipt_no,receipt_date,tax_no,tax_date,remitted,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", [_free_sale_id(c), bid, doc, day, out[0][0], tot, rc, rc and day, tax, tax and day, sent or None, now()]).lastrowid
             for i, x in enumerate(out, 1):
                 c.execute("""INSERT INTO sale_lines(sale_id,line_no,customer_id,lot_id,description,price,qty,discount,net,unit_cost,box,note)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", [sid, i, x[0] if x[0] != out[0][0] else None, *x[1:10]])
                 if not sales_only and c.execute("SELECT track_stock FROM products WHERE id=?", [x[10]]).fetchone()[0]:
-                    c.execute("INSERT INTO stock_moves(branch_id,lot_id,qty,kind,ref,sale_id,at,note) VALUES(?,?,?,'sale',?,?,?,'')", [bid, x[1], -x[4], doc, sid, day])
-            for m, (amt, card) in pays.items():
+                    c.execute("INSERT INTO stock_moves(id,branch_id,lot_id,qty,kind,ref,sale_id,at,note) VALUES(?,?,?,?,'sale',?,?,?,'')", [sync.new_id(c, "stock_moves"), bid, x[1], -x[4], doc, sid, day])
+            for (m, card), amt in pays.items():
                 if amt:
                     c.execute("INSERT INTO payments(sale_id,method,amount,card_last4) VALUES(?,?,?,?)", [sid, m, amt, card])
             lines, total = lines + len(out), total + tot
-            for kind, no, pre in (("sale", doc, ""), ("receipt", rc, "BC"), ("tax", tax, "RC")):
+            for kind, no, pre in (("sale", doc, ""), ("receipt", rc, "(?:BC|SP)"), ("tax", tax, "RC")):
                 g = re.fullmatch(pre + r"(\d{4})(\d+)", no or "")
                 if g:
                     seq[kind, g[1]] = max(seq[kind, g[1]], int(g[2]))
@@ -192,7 +226,7 @@ def run(path, branch_code, sales_only=False):
             c.execute("""INSERT INTO doc_sequences VALUES(?,?,?,?) ON CONFLICT(branch_id,kind,period)
                 DO UPDATE SET last_no=MAX(last_no,excluded.last_no)""", [bid, kind, p, v])
         rep.update(bills=len(docs) - skipped, skipped_bills=skipped, lines=lines, total=total / 100)
-        c.execute("INSERT INTO audit_log(at,action,detail) VALUES(?,?,?)", [now(), "นำเข้า Excel", json.dumps(rep, ensure_ascii=False)])
+        c.execute("INSERT INTO audit_log(id,at,action,detail) VALUES(?,?,?,?)", [sync.new_id(c, "audit_log"), now(), "นำเข้า Excel", json.dumps(rep, ensure_ascii=False)])
     c.close()
     return rep
 

@@ -1,13 +1,17 @@
-import hashlib, io, json, secrets, time
+import hashlib, hmac, io, json, re, secrets, sqlite3, time, traceback
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from fastapi import Body, Depends, FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from . import db, services as sv
+from starlette.background import BackgroundTask
+from starlette.requests import ClientDisconnect
+from . import db, services as sv, sync
 from .db import AppError, baht, norm, thdate, today, tx
+from .version import VERSION
 
 HERE = Path(__file__).parent
 
@@ -16,11 +20,20 @@ HERE = Path(__file__).parent
 async def lifespan(_):
     db.init()
     db.backup(daily=True)
+    c = db.connect()
+    loop = sync.Loop() if sync.node(c) else None
+    c.close()
+    if loop:
+        loop.start()
     yield
+    if loop:
+        loop.off.set()
 
 
 app = FastAPI(title="Frank Lunettes POS", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+app.state.ctl = None    # launcher.py ใส่ตัวควบคุมโปรแกรมไว้ตรงนี้ (เปิด/ปิดระบบ ให้เครื่องอื่นใช้)
+app.state.busy = ""     # มีข้อความ = กำลังเปลี่ยนฐานข้อมูล ห้ามใช้งานชั่วคราว
 T = Jinja2Templates(directory=HERE / "templates")
 T.env.filters.update(baht=baht, thdate=thdate, bahttext=db.bahttext, custname=sv.cust_name, custaddr=sv.cust_address, pay=sv.pay_text,
                      num=lambda s: f"{(s or 0) / 100:.2f}".rstrip("0").rstrip("."))
@@ -32,9 +45,30 @@ class NeedLogin(Exception):
     pass
 
 
+@app.middleware("http")
+async def _busy(req, call_next):
+    if app.state.busy and not req.url.path.startswith(("/static", "/health")):
+        return JSONResponse({"error": app.state.busy}, 503) if req.url.path.startswith("/api") else Response(app.state.busy, 503, media_type="text/plain; charset=utf-8")
+    return await call_next(req)
+
+
 @app.exception_handler(NeedLogin)
 async def _login(req, e):
     return JSONResponse({"error": "หมดเวลาใช้งาน กรุณาเข้าสู่ระบบใหม่"}, 401) if req.url.path.startswith("/api") else RedirectResponse("/login", 303)
+
+
+@app.exception_handler(Exception)
+async def _crash(req, e):
+    """ข้อผิดพลาดที่ไม่ได้คาดไว้: จดรายละเอียดไว้หาสาเหตุ (ไม่จดข้อมูลที่ผู้ใช้กรอก) แล้วบอกผู้ใช้เป็นภาษาคน"""
+    try:
+        with open(db.DATA / "log.txt", "a", encoding="utf-8") as f:
+            f.write(f"{db.now()} {req.method} {req.url.path}\n{''.join(traceback.format_exception(e))}\n")
+    except OSError:
+        pass
+    locked = isinstance(e, sqlite3.OperationalError) and "locked" in str(e)
+    msg = ("มีโปรแกรมอื่นใช้ฐานข้อมูลค้างอยู่ เช่น DBeaver ปิดโปรแกรมนั้นแล้วลองใหม่" if locked else
+           "โปรแกรมขัดข้อง รายการนี้ยังไม่ถูกบันทึก แจ้งผู้ดูแลระบบให้ดูไฟล์ log.txt ในโฟลเดอร์ข้อมูล")
+    return JSONResponse({"error": msg}, 500) if req.url.path.startswith("/api") else T.TemplateResponse(req, "message.html", {"msg": msg}, status_code=500)
 
 
 @app.exception_handler(AppError)
@@ -63,8 +97,12 @@ def user(req: Request, c=Depends(conn)):
 
 def owner(u=Depends(user)):
     if not u["owner"]:
-        raise AppError("หน้านี้สำหรับเจ้าของร้านเท่านั้น")
+        raise AppError("หน้านี้สำหรับผู้ดูแลระบบเท่านั้น")
     return u
+
+
+def is_local(req):
+    return req.client.host in ("127.0.0.1", "::1", "testclient")
 
 
 def quick():
@@ -74,12 +112,18 @@ def quick():
     return [(n, a.isoformat(), z.isoformat()) for n, a, z in [("วันนี้", t, t), ("เมื่อวาน", t - timedelta(1), t - timedelta(1)), ("เดือนนี้", first, t), ("เดือนก่อน", last.replace(day=1), last)]]
 
 
+def all_branches(c):
+    return c.execute("SELECT * FROM branches ORDER BY id").fetchall()
+
+
 def page(req, c, u, name, **k):
-    return T.TemplateResponse(req, name, {"u": u, "branches": c.execute("SELECT * FROM branches ORDER BY id").fetchall(), "today": today(), "quick": quick(), "path": req.url.path, **k})
+    """node = สถานะการส่งข้อมูล (เฉพาะเครื่องประจำสาขา) ; ro = เหตุผลที่หน้านี้ดูได้อย่างเดียว"""
+    n = sync.node(c)
+    return T.TemplateResponse(req, name, {"u": u, "node": sync.status(c) if n else None, "ro": sync.why_not(c, u["branch_id"]), "branches": [b for b in all_branches(c) if not n or b["id"] == n], "today": today(), "quick": quick(), "path": req.url.path, **k})
 
 
 def start_session(c, uid, branch):
-    tok = secrets.token_urlsafe(32)
+    tok, branch = secrets.token_urlsafe(32), sync.node(c) or branch
     with tx(c):
         c.execute("DELETE FROM sessions WHERE expires<?", [db.now()])
         c.execute("INSERT INTO sessions VALUES(?,?,?,?)", [hashlib.sha256(tok.encode()).hexdigest(), uid, branch, (datetime.now() + timedelta(hours=14)).isoformat(" ", "seconds")])
@@ -95,18 +139,18 @@ def no_users(c):
 
 @app.get("/health")
 def health():
-    return {"app": "frank-pos"}
+    return {"app": "frank-pos", "version": VERSION}
 
 
 @app.get("/login")
 def login_page(req: Request, c=Depends(conn)):
-    return T.TemplateResponse(req, "login.html", {"first": no_users(c), "local": req.client.host in ("127.0.0.1", "::1", "testclient"),
+    return T.TemplateResponse(req, "login.html", {"first": no_users(c), "local": is_local(req),
                                                   "branches": c.execute("SELECT * FROM branches").fetchall()})
 
 
 @app.post("/api/setup")
 def setup(req: Request, d: dict = Body(), c=Depends(conn)):
-    if req.client.host not in ("127.0.0.1", "::1", "testclient"):
+    if not is_local(req):
         raise AppError("ตั้งค่าครั้งแรกต้องทำที่เครื่องหลักเท่านั้น")
     if d.get("password") != d.get("password2"):
         raise AppError("รหัสผ่านสองช่องไม่ตรงกัน")
@@ -145,28 +189,41 @@ def logout(u=Depends(user), c=Depends(conn)):
 
 @app.post("/api/branch")
 def switch(d: dict = Body(), u=Depends(owner), c=Depends(conn)):
+    sync.hub_only(c)
     c.execute("UPDATE sessions SET branch_id=? WHERE token=?", [int(d["branch_id"]), u["token"]])
     return {"go": "/"}
+
+
+def no_staff(c):
+    """สาขาที่ยังไม่มีบัญชีเจ้าหน้าที่ พร้อมชื่อผู้ใช้ที่แนะนำ"""
+    used = {r[0].lower() for r in c.execute("SELECT username FROM users")}
+    out = []
+    for b in c.execute("SELECT id,code,name FROM branches b WHERE NOT EXISTS(SELECT 1 FROM users WHERE role='staff' AND active=1 AND branch_id=b.id) ORDER BY id"):
+        name = {"BN": "Cbana"}.get(b["code"], b["code"].lower())
+        out.append({"id": b["id"], "name": b["name"], "username": "" if name.lower() in used else name})
+    return out
 
 
 # ---------- ขาย ----------
 @app.get("/")
 def home(req: Request, u=Depends(user), c=Depends(conn)):
-    b = u["branch_id"]
+    b, hub = u["branch_id"], u["owner"] and not sync.node(c)
     one = lambda q, *a: c.execute(q, a).fetchone()
     return page(req, c, u, "home.html",
         day=one("SELECT COUNT(*) n,COALESCE(SUM(total),0) t FROM sales WHERE branch_id=? AND sale_date=? AND status='ok'", b, today()),
         every=c.execute("""SELECT b.id,b.name,COUNT(s.id) n,COALESCE(SUM(s.total),0) t FROM branches b LEFT JOIN sales s ON s.branch_id=b.id AND s.sale_date=? AND s.status='ok'
-            GROUP BY b.id ORDER BY b.id""", [today()]).fetchall() if u["owner"] else [],
+            GROUP BY b.id ORDER BY b.id""", [today()]).fetchall() if hub else [],
+        seen={r["branch_id"]: r["last_seen"] for r in c.execute("SELECT * FROM sync_nodes WHERE state IN('joined','active')")},
         incoming=one("SELECT COUNT(*) FROM transfers WHERE to_branch=? AND status='sent'", b)[0],
         ready=one("SELECT COUNT(*) FROM jobs WHERE branch_id=? AND status='ready'", b)[0],
         late=one("SELECT COUNT(*) FROM jobs WHERE branch_id=? AND status='waiting' AND due_date<>'' AND due_date<=?", b, today())[0],
-        nostaff=u["owner"] and not one("SELECT 1 FROM users WHERE role='staff'"),
-        noaddr=c.execute("SELECT name FROM branches WHERE address='' OR tax_branch=''").fetchall() if u["owner"] else [])
+        nostaff=no_staff(c) if hub else [],
+        noaddr=c.execute("SELECT name FROM branches WHERE address='' OR tax_branch=''").fetchall() if hub else [])
 
 
 @app.get("/sell")
 def sell(req: Request, edit: int = 0, customer: int = 0, u=Depends(user), c=Depends(conn)):
+    sync.guard(c, u["branch_id"])
     init = {"edit": None}
     cust = sv.get_customer(c, u, customer) if customer else c.execute("SELECT * FROM customers WHERE code=?", [sv.WALKIN]).fetchone()
     if edit:
@@ -264,7 +321,8 @@ def sale_ctx(c, u, sid):
 
 @app.get("/sales/{sid}")
 def sale_page(req: Request, sid: int, u=Depends(user), c=Depends(conn)):
-    return page(req, c, u, "sale.html", **sale_ctx(c, u, sid))
+    x = sale_ctx(c, u, sid)
+    return page(req, c, u, "sale.html", **x, ro=sync.why_not(c, x["s"]["branch_id"]))
 
 
 @app.post("/api/sales/{sid}/void")
@@ -287,7 +345,7 @@ def api_issue(sid: int, d: dict = Body(), u=Depends(user), c=Depends(conn)):
 def print_blank(req: Request, kind: str, u=Depends(user), c=Depends(conn)):
     b = c.execute("SELECT * FROM branches WHERE id=?", [u["branch_id"]]).fetchone()
     if kind in ("sale", "receipt"):
-        return page(req, c, u, "print_doc.html", kind=kind, s=None, lines=[], b=b, cust=None)
+        return page(req, c, u, "print_doc.html", kind=kind, s=None, pages=[([], 0)], b=b, cust=None)
     return page(req, c, u, "print_form.html", kind="info" if kind == "info" else "job", b=b, j=None, cust=None, rx={})
 
 
@@ -305,12 +363,28 @@ def print_job(req: Request, jid: int, u=Depends(user), c=Depends(conn)):
                 b=c.execute("SELECT * FROM branches WHERE id=?", [j["branch_id"]]).fetchone())
 
 
+DOC_ROWS = {"sale": (9, 46), "receipt": (9, 50), "tax": (35, 66)}  # บรรทัดต่อแผ่น, ตัวอักษรต่อบรรทัดในช่องรายละเอียด
+
+
+def doc_pages(lines, room, width):
+    """แบ่งรายการลงเอกสารทีละแผ่น คืน [(รายการ, บรรทัดว่างที่เหลือ)] ; ชื่อยาวที่ต้องขึ้นบรรทัดใหม่นับเพิ่ม (สระบน/ล่างและวรรณยุกต์ไม่กินความกว้าง)"""
+    pages, left = [([], room)], room
+    for x in lines:
+        need = min(room, max(1, -(-len(re.sub("[\u0e31\u0e34-\u0e3a\u0e47-\u0e4e]", "", x["description"])) // width)))
+        if need > left and pages[-1][0]:
+            pages.append(([], room))
+            left = room
+        left -= need
+        pages[-1] = (pages[-1][0] + [x], left)
+    return pages
+
+
 @app.get("/print/{kind}/{sid}")
 def print_doc(req: Request, kind: str, sid: int, u=Depends(user), c=Depends(conn)):
     x = sale_ctx(c, u, sid)
     if kind not in ("sale", "receipt", "tax") or (kind != "sale" and not x["s"][kind + "_no"]):
         raise AppError("บิลนี้ยังไม่ได้ออกเอกสารนี้")
-    return page(req, c, u, "print_doc.html", kind=kind, **x)
+    return page(req, c, u, "print_doc.html", kind=kind, pages=doc_pages(x["lines"], *DOC_ROWS[kind]), **x)
 
 
 # ---------- ลูกค้า ----------
@@ -326,7 +400,7 @@ def customer(req: Request, cid: int, u=Depends(user), c=Depends(conn)):
     k = sv.get_customer(c, u, cid)
     lines = c.execute("""SELECT s.id,s.doc_no,s.sale_date,b.name branch,x.description,x.qty,x.net,s.branch_id FROM sale_lines x JOIN sales s ON s.id=x.sale_id JOIN branches b ON b.id=s.branch_id
         WHERE s.status='ok' AND COALESCE(x.customer_id,s.customer_id)=? AND (? OR s.branch_id=?) ORDER BY s.sale_date DESC,s.id DESC,x.line_no LIMIT 200""", [cid, u["owner"], u["branch_id"]]).fetchall()
-    return page(req, c, u, "customer.html", k=k, rx=c.execute("SELECT * FROM prescriptions WHERE customer_id=? ORDER BY id DESC", [cid]).fetchall(), lines=lines)
+    return page(req, c, u, "customer.html", k=k, ro=sync.why_not(c, k["branch_id"]), rx=c.execute("SELECT * FROM prescriptions WHERE customer_id=? ORDER BY id DESC", [cid]).fetchall(), lines=lines)
 
 
 @app.post("/api/customers")
@@ -348,7 +422,7 @@ def api_add_rx(cid: int, d: dict = Body(), u=Depends(user), c=Depends(conn)):
 
 # ---------- สต็อก ----------
 def own_branches(c, u):
-    return c.execute("SELECT * FROM branches WHERE ? OR id=? ORDER BY id", [u["owner"], u["branch_id"]]).fetchall()
+    return c.execute("SELECT * FROM branches WHERE ? OR id=? ORDER BY id", [u["owner"] and not sync.node(c), u["branch_id"]]).fetchall()
 
 
 @app.get("/stock")
@@ -378,7 +452,7 @@ def product(req: Request, pid: int, u=Depends(user), c=Depends(conn)):
         raise AppError("ไม่พบสินค้า")
     lots = c.execute("SELECT * FROM lots WHERE product_id=? ORDER BY id", [pid]).fetchall()
     bal = {(r[0], r[1]): r[2] for r in c.execute("SELECT lot_id,branch_id,SUM(qty) FROM stock_moves WHERE lot_id IN(SELECT id FROM lots WHERE product_id=?) AND (? OR branch_id=?) GROUP BY 1,2", [pid, u["owner"], u["branch_id"]])}
-    moves = c.execute("""SELECT m.*,l.lot,b.name branch FROM stock_moves m JOIN lots l ON l.id=m.lot_id JOIN branches b ON b.id=m.branch_id WHERE l.product_id=? AND (? OR m.branch_id=?) ORDER BY m.id DESC LIMIT 300""", [pid, u["owner"], u["branch_id"]]).fetchall()
+    moves = c.execute("""SELECT m.*,l.lot,b.name branch FROM stock_moves m JOIN lots l ON l.id=m.lot_id JOIN branches b ON b.id=m.branch_id WHERE l.product_id=? AND (? OR m.branch_id=?) ORDER BY m.at DESC,m.id DESC LIMIT 300""", [pid, u["owner"], u["branch_id"]]).fetchall()
     return page(req, c, u, "product.html", branches=own_branches(c, u), p=p, lots=lots, bal=bal, moves=moves)
 
 
@@ -410,6 +484,7 @@ def api_product(pid: int, d: dict = Body(), u=Depends(owner), c=Depends(conn)):
     if not norm(d.get("name")) or db.satang(d.get("list_price")) < 0:
         raise AppError("กรอกชื่อและราคาให้ถูกต้อง")
     with tx(c):
+        sync.hub_only(c)
         c.execute("UPDATE products SET name=?,category=?,model=?,supplier=?,list_price=? WHERE id=?", [*[norm(d.get(k)) for k in ("name", "category", "model", "supplier")], db.satang(d.get("list_price")), pid])
         for k, v in d.items():
             if k.startswith("cost_") and k[5:].isdigit():
@@ -422,10 +497,10 @@ def api_product(pid: int, d: dict = Body(), u=Depends(owner), c=Depends(conn)):
 @app.get("/transfers")
 def transfers(req: Request, u=Depends(user), c=Depends(conn)):
     rows = [dict(r) for r in c.execute("""SELECT t.*,a.name f,b.name t,x.name sender,y.name receiver FROM transfers t JOIN branches a ON a.id=from_branch JOIN branches b ON b.id=to_branch
-        LEFT JOIN users x ON x.id=sent_by LEFT JOIN users y ON y.id=done_by WHERE ? OR t.from_branch=? OR t.to_branch=? ORDER BY t.id DESC LIMIT 100""", [u["owner"], u["branch_id"], u["branch_id"]])]
+        LEFT JOIN users x ON x.id=sent_by LEFT JOIN users y ON y.id=done_by WHERE ? OR t.from_branch=? OR t.to_branch=? ORDER BY t.sent_at DESC,t.id DESC LIMIT 100""", [u["owner"], u["branch_id"], u["branch_id"]])]
     for r in rows:
         r["lines"] = c.execute("SELECT x.qty,l.lot,p.code,p.name FROM transfer_lines x JOIN lots l ON l.id=x.lot_id JOIN products p ON p.id=l.product_id WHERE transfer_id=?", [r["id"]]).fetchall()
-    return page(req, c, u, "transfers.html", rows=rows)
+    return page(req, c, u, "transfers.html", rows=rows, branches=all_branches(c))
 
 
 @app.post("/api/transfers")
@@ -465,6 +540,7 @@ def api_job(d: dict = Body(), u=Depends(user), c=Depends(conn)):
 def api_job_status(jid: int, d: dict = Body(), u=Depends(user), c=Depends(conn)):
     if d.get("status") not in sv.JOB_STATUS:
         raise AppError("สถานะไม่ถูกต้อง")
+    sync.guard(c, u["branch_id"])
     c.execute("UPDATE jobs SET status=? WHERE id=? AND branch_id=?", [d["status"], jid, u["branch_id"]])
     return {"go": "/jobs"}
 
@@ -480,6 +556,7 @@ def reports(req: Request, d1: str = "", d2: str = "", branch: int | None = None,
 @app.post("/api/remit")
 def api_remit(d: dict = Body(), u=Depends(user), c=Depends(conn)):
     day = db.iso(d.get("day"))
+    sync.guard(c, u["branch_id"])
     c.execute("UPDATE sales SET remitted=? WHERE branch_id=? AND sale_date=? AND remitted IS NULL AND status='ok'", [db.now(), u["branch_id"], day])
     return {"reload": 1}
 
@@ -530,21 +607,24 @@ def export(d1: str = "", d2: str = "", branch: int | None = None, u=Depends(user
 # ---------- ตั้งค่า ----------
 @app.get("/settings")
 def settings(req: Request, u=Depends(owner), c=Depends(conn)):
-    baks = sorted(db.BACKUPS.glob("frank_pos_*.db"), reverse=True)[:5] if db.BACKUPS.exists() else []
-    return page(req, c, u, "settings.html", used=sv.used_branches(c), users=c.execute("SELECT u.*,b.name branch FROM users u JOIN branches b ON b.id=u.branch_id ORDER BY u.id").fetchall(), baks=[p.name for p in baks], dbfile=db.DB,
-                bakdir=db.BACKUPS, logs=c.execute("SELECT a.*,u.name FROM audit_log a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT 30").fetchall())
+    if sync.node(c):
+        raise AppError("ผู้ใช้และสาขาแก้ได้ที่เครื่องแอดมินเท่านั้น แล้วจะส่งมาเครื่องนี้เองตอนซิงก์")
+    return page(req, c, u, "settings.html", used=sv.used_branches(c), users=c.execute("SELECT u.*,b.name branch FROM users u JOIN branches b ON b.id=u.branch_id ORDER BY u.role<>'owner',u.branch_id,u.id").fetchall(), nostaff=no_staff(c), me=c.execute("SELECT username FROM users WHERE id=?", [u["id"]]).fetchone()[0],
+                noadmin=not c.execute("SELECT 1 FROM users WHERE username='admin'").fetchone(), logs=c.execute("SELECT a.*,u.name FROM audit_log a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.at DESC,a.id DESC LIMIT 30").fetchall())
 
 
 @app.post("/api/settings/branch")
 def api_branch_add(d: dict = Body(), u=Depends(owner), c=Depends(conn)):
     with tx(c):
+        sync.hub_only(c)
         sv.add_branch(c, u, d)
-    return {"reload": 1, "msg": f"เพิ่มสาขา {norm(d.get('name'))} แล้ว ต่อไปเพิ่มพนักงานของสาขานี้"}
+    return {"reload": 1, "msg": f"เพิ่มสาขา {norm(d.get('name'))} แล้ว ต่อไปสร้างบัญชีเจ้าหน้าที่ของสาขานี้"}
 
 
 @app.post("/api/settings/branch/{bid}/delete")
 def api_branch_delete(bid: int, u=Depends(owner), c=Depends(conn)):
     with tx(c):
+        sync.hub_only(c)
         sv.delete_branch(c, u, bid)
     return {"reload": 1, "msg": "ลบสาขาแล้ว"}
 
@@ -552,6 +632,7 @@ def api_branch_delete(bid: int, u=Depends(owner), c=Depends(conn)):
 @app.post("/api/settings/branch/{bid}")
 def api_branch(bid: int, d: dict = Body(), u=Depends(owner), c=Depends(conn)):
     with tx(c):
+        sync.hub_only(c)
         v = sv.branch_values(c, d, bid)
         c.execute("UPDATE branches SET name=?,company=?,tax_branch=?,address=?,phone=?,tax_id=? WHERE id=?", [*v.values(), bid])
         sv.log(c, u, "แก้ไขสาขา", d)
@@ -561,6 +642,7 @@ def api_branch(bid: int, d: dict = Body(), u=Depends(owner), c=Depends(conn)):
 @app.post("/api/settings/users")
 def api_users(d: dict = Body(), u=Depends(owner), c=Depends(conn)):
     with tx(c):
+        sync.hub_only(c)
         sv.add_user(c, d)
     return {"reload": 1}
 
@@ -568,18 +650,218 @@ def api_users(d: dict = Body(), u=Depends(owner), c=Depends(conn)):
 @app.post("/api/settings/users/{uid}")
 def api_user(uid: int, d: dict = Body(), u=Depends(owner), c=Depends(conn)):
     with tx(c):
-        if "active" in d:
-            if uid == u["id"]:
-                raise AppError("ปิดบัญชีของตัวเองไม่ได้")
-            c.execute("UPDATE users SET active=? WHERE id=?", [1 if d["active"] else 0, uid])
-        if d.get("password"):
-            if len(d["password"]) < 8:
-                raise AppError("รหัสผ่านต้องยาวอย่างน้อย 8 ตัว")
-            c.execute("UPDATE users SET pw=? WHERE id=?", [sv.hash_pw(d["password"]), uid])
-        c.execute("DELETE FROM sessions WHERE user_id=? AND token<>?", [uid, u["token"]])
-    return {"reload": 1}
+        sync.hub_only(c)
+        sv.edit_user(c, u, uid, d)
+    return {"reload": 1, "msg": "บันทึกแล้ว"}
 
 
-@app.post("/api/backup")
-def api_backup(u=Depends(owner)):
-    return {"reload": 1, "msg": f"สำรองแล้ว: {db.backup().name}"}
+# ---------- ดูแลระบบ (ผู้ดูแลระบบเท่านั้น) ----------
+@app.get("/system")
+def system(req: Request, u=Depends(owner), c=Depends(conn)):
+    baks = sorted(db.BACKUPS.glob("*.db"), key=lambda p: p.stat().st_mtime, reverse=True)[:5] if db.BACKUPS.exists() else []
+    return page(req, c, u, "system.html", baks=[p.name for p in baks], bakdir=db.BACKUPS, dbfile=db.DB, local=is_local(req), ctl=app.state.ctl, version=VERSION,
+                nodes={r["branch_id"]: r for r in c.execute("SELECT * FROM sync_nodes")})
+
+
+def drop(f, age=0):
+    """ลบไฟล์ชั่วคราว ; ถ้า Windows ยังล็อกอยู่ ปล่อยไว้ให้รอบหน้าลบ ไม่ให้งานที่สำเร็จแล้วกลายเป็นข้อผิดพลาด"""
+    try:
+        if not age or time.time() - f.stat().st_mtime >= age:
+            f.unlink()
+    except OSError:
+        pass
+
+
+def uploads():
+    """ที่พักไฟล์ชั่วคราว ; เก็บกวาดของค้างจากครั้งก่อน"""
+    for p in [*db.DATA.glob("upload_*"), *db.DATA.glob("download_*"), *db.DATA.glob("backup_*.tmp")]:
+        drop(p, 3600)
+    return db.DATA
+
+
+async def save_upload(req, ext, limit_mb):
+    """เนื้อไฟล์ส่งมาเป็น body ตรงๆ เขียนลงดิสก์ทีละส่วน"""
+    out, size = uploads() / f"upload_{secrets.token_hex(16)}{ext}", 0
+    try:
+        with open(out, "wb") as f:
+            async for chunk in req.stream():
+                size += len(chunk)
+                if size > limit_mb * 2**20:
+                    raise AppError(f"ไฟล์ใหญ่เกิน {limit_mb} MB")
+                f.write(chunk)
+        if not size:
+            raise AppError("เลือกไฟล์ก่อน")
+    except BaseException:
+        drop(out)
+        raise
+    return out
+
+
+@app.get("/api/system/backup")
+def sys_backup(u=Depends(owner), c=Depends(conn)):
+    out = db.export(db.DATA / f"download_{secrets.token_hex(8)}.db")
+    sv.log(c, u, "สำรองข้อมูล", "ดาวน์โหลดไฟล์ข้อมูลทั้งหมด")
+    return FileResponse(out, filename=f"FrankLunettes_{today()}.db", media_type="application/octet-stream", background=BackgroundTask(drop, out))
+
+
+@app.post("/api/system/restore/check")
+async def sys_restore_check(req: Request, u=Depends(owner), c=Depends(conn)):
+    if sync.node(c):
+        raise AppError("เครื่องประจำสาขากู้ไฟล์เองไม่ได้ เพราะเลขเอกสารอาจซ้ำ ให้แอดมินสร้างรหัสเชื่อมต่อใหม่แทน")
+    f = await save_upload(req, ".db", 1000)
+    try:
+        i = await run_in_threadpool(db.inspect, f)
+        if i["node"]:
+            raise AppError("ไฟล์นี้เป็นข้อมูลของเครื่องประจำสาขา มีแค่สาขาเดียว ใช้กับเครื่องแอดมินไม่ได้")
+        return {"id": f.stem, **i}
+    except AppError:
+        drop(f)
+        raise
+
+
+@app.post("/api/system/restore")
+def sys_restore(d: dict = Body(), u=Depends(owner), c=Depends(conn)):
+    sync.hub_only(c)
+    c.close()
+    f = db.DATA / f"{d.get('id')}.db"
+    if not re.fullmatch(r"upload_[0-9a-f]{32}", str(d.get("id"))) or not f.exists():
+        raise AppError("เลือกไฟล์ใหม่อีกครั้ง")
+    app.state.busy = "กำลังนำข้อมูลเข้า รอสักครู่แล้วลองใหม่"
+    try:
+        db.restore(f)
+    finally:
+        app.state.busy = ""
+        drop(f)
+    c = db.connect()
+    c.execute("INSERT INTO audit_log(id,at,user_id,action,detail) VALUES(?,?,NULL,'ใช้ข้อมูลจากไฟล์สำรอง',?)", [sync.new_id(c, "audit_log"), db.now(), f"โดย {u['name']}"])
+    c.close()
+    return {"go": "/login"}
+
+
+@app.post("/api/system/excel")
+async def sys_excel(req: Request, branch: str, only: int = 0, u=Depends(owner)):
+    f = await save_upload(req, ".xlsx", 100)
+
+    def job():
+        from . import importer
+        db.backup()
+        try:
+            r = importer.run(f, branch, bool(only))
+        except AppError:
+            raise
+        except Exception as e:
+            raise AppError(f"อ่านไฟล์ Excel นี้ไม่ได้ ข้อมูลเดิมไม่เปลี่ยน ({type(e).__name__})")
+        c = db.connect()
+        sv.log(c, u, "นำเข้า Excel", {"branch": branch, "bills": r["bills"], "customers": r["customers"]})
+        c.close()
+        return r
+    try:
+        r = await run_in_threadpool(job)
+    finally:
+        drop(f)
+    return {"text": f"บิลใหม่ {r['bills']:,} ใบ รวม {r['total']:,.2f} บาท ข้ามบิลที่มีอยู่แล้ว {r['skipped_bills']:,} ใบ ลูกค้าใหม่ {r['customers']:,} คน"}
+
+
+# ---------- ซิงก์ระหว่างเครื่องแอดมินกับเครื่องประจำสาขา ----------
+@app.post("/api/system/node")
+def node_code(d: dict = Body(), u=Depends(owner), c=Depends(conn)):
+    with tx(c):
+        bid = int(d.get("branch") or 0)
+        code = sync.make_code(c, bid, bool(d.get("skip")))
+        sv.log(c, u, "สร้างรหัสเชื่อมต่อเครื่องสาขา", {"branch": bid, "skip": bool(d.get("skip"))})
+    return {"code": code}
+
+
+@app.post("/api/system/node/off")
+def node_off(d: dict = Body(), u=Depends(owner), c=Depends(conn)):
+    with tx(c):
+        sync.hub_only(c)
+        sync.take_back(c, int(d.get("branch") or 0))
+        sv.log(c, u, "เลิกใช้เครื่องประจำสาขา", {"branch": d.get("branch")})
+    return {"reload": 1, "msg": "เครื่องแอดมินบันทึกแทนสาขานี้ได้แล้ว"}
+
+
+@app.post("/api/system/sync")
+def sync_now(u=Depends(user)):
+    sync.run_once()
+    return {"reload": 1, "msg": "ส่งและรับข้อมูลเรียบร้อย"}
+
+
+@app.post("/api/system/hub")
+def sync_hub(d: dict = Body(), u=Depends(owner), c=Depends(conn)):
+    url = sync.address(norm(d.get("hub")))
+    if not sync.node(c) or not url:
+        raise AppError("กรอกที่อยู่เครื่องแอดมิน เช่น 100.64.0.1")
+    sync.put(c, "hub", url)
+    sync.run_once()
+    return {"reload": 1, "msg": "ต่อกับเครื่องแอดมินได้แล้ว"}
+
+
+async def packed(req):
+    out = bytearray()
+    try:
+        async for chunk in req.stream():
+            out += chunk
+            if len(out) > 200 * 2**20:
+                raise AppError("ข้อมูลใหญ่เกินไป")
+    except ClientDisconnect:  # เน็ตหลุดกลางทาง เครื่องสาขาจะส่งใหม่เอง
+        raise AppError("เน็ตหลุดระหว่างส่ง")
+    return bytes(out)
+
+
+@app.post("/api/sync/join")
+async def sync_join(req: Request):
+    d = sync.decode(await packed(req))
+    f = await run_in_threadpool(sync.join, str(d.get("code")))
+    return FileResponse(f, media_type="application/octet-stream", background=BackgroundTask(drop, f))
+
+
+@app.post("/api/sync/{act}")
+async def sync_api(act: str, req: Request):
+    """เครื่องสาขายืนยันตัวด้วยโทเคนที่ได้ตอนเชื่อมต่อ ไม่ใช้บัญชีผู้ใช้"""
+    raw, tok = await packed(req), (req.headers.get("authorization") or "").removeprefix("Bearer ")
+    r = await run_in_threadpool(lambda: sync.encode(sync.serve(act, sync.decode(raw), tok)))
+    return Response(r, media_type="application/octet-stream")
+
+
+def control(req):
+    if not is_local(req):
+        raise AppError("ปุ่มนี้ต้องกดที่เครื่องหลักเท่านั้น")
+    if not app.state.ctl:
+        raise AppError("ใช้ได้เมื่อเปิดด้วย FrankLunettes.exe")
+    return app.state.ctl
+
+
+@app.post("/api/system/share")
+def sys_share(req: Request, d: dict = Body(), u=Depends(owner)):
+    control(req).send("share", bool(d.get("on")))
+    return {"wait": 1}
+
+
+@app.post("/api/system/quit")
+def sys_quit(req: Request, u=Depends(owner)):
+    control(req).send("quit")
+    return {"closed": "ปิดระบบแล้ว ปิดหน้าต่างนี้ได้เลย เปิดใหม่จากไอคอน Frank Lunettes บนหน้าจอ"}
+
+
+@app.post("/api/system/move")
+def sys_move(req: Request, u=Depends(owner)):
+    ctl = control(req)
+    app.state.busy = "เครื่องหลักกำลังย้ายไปเครื่องใหม่ หยุดขายชั่วคราว"
+    try:
+        out, i = ctl.move()
+    except BaseException:
+        app.state.busy = ""
+        raise
+    ctl.send("quit")
+    return {"closed": f"พร้อมย้ายแล้ว บันทึกครบ {i['bills']:,} บิล ไว้ที่โฟลเดอร์ {out}  คัดลอกทั้งโฟลเดอร์ไปเครื่องใหม่ เปิด FrankLunettes.exe แล้วเลือก \"ย้ายข้อมูลมาจากเครื่องเก่า\""}
+
+
+@app.post("/api/system/upgrade")
+def sys_upgrade(req: Request, d: dict = Body()):
+    """โปรแกรมรุ่นใหม่ในเครื่องเดียวกันขอให้รุ่นนี้หยุด ; ยืนยันด้วยรหัสในโฟลเดอร์ข้อมูลของผู้ใช้ Windows คนเดียวกัน"""
+    ctl = control(req)
+    if not hmac.compare_digest(str(d.get("token") or "").encode(), ctl.token.encode()):
+        raise AppError("ไม่ได้รับอนุญาต")
+    ctl.send("quit")
+    return {"ok": 1}

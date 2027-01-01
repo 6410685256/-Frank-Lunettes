@@ -1,5 +1,5 @@
 """การเชื่อมต่อฐานข้อมูล, สำรองข้อมูล และตัวช่วยเรื่องเงิน/วันที่"""
-import os, re, shutil, sqlite3, sys
+import os, re, secrets, shutil, sqlite3, sys
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -27,6 +27,7 @@ def connect():
 
 
 def init():
+    from . import sync
     DATA.mkdir(parents=True, exist_ok=True)
     c = connect()
     c.execute("PRAGMA journal_mode=WAL")
@@ -50,6 +51,7 @@ def init():
         for v in (("Deposit", "ค่ามัดจำสินค้า", "ค่ามัดจำ", "FRANK"), ("other", "อื่นๆ", "อื่นๆ", "Other")):
             c.execute("INSERT OR IGNORE INTO products(code,name,category,supplier,track_stock) VALUES(?,?,?,?,0)", v)
         c.execute("INSERT INTO lots(product_id) SELECT id FROM products p WHERE NOT EXISTS(SELECT 1 FROM lots WHERE product_id=p.id)")
+        sync.install(c)
     c.close()
 
 
@@ -78,8 +80,7 @@ def backup(keep=30, daily=False):
 
 def export(out):
     """คัดลอกฐานข้อมูลทั้งก้อนเป็นไฟล์เดียว (ทำได้แม้กำลังขายอยู่)"""
-    tmp = DATA / "backup.tmp"
-    tmp.unlink(missing_ok=True)
+    tmp = DATA / f"backup_{secrets.token_hex(4)}.tmp"
     src, dst = connect(), sqlite3.connect(tmp)
     try:
         src.backup(dst)
@@ -103,7 +104,7 @@ def inspect(path):
         if c.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise AppError("ไฟล์ข้อมูลเสียหาย ลองใช้ไฟล์สำรองอื่น")
         n = c.execute("SELECT COUNT(*),MAX(sale_date) FROM sales").fetchone()
-        return {"bills": n[0], "last": thdate(n[1]), "customers": c.execute("SELECT COUNT(*) FROM customers").fetchone()[0]}
+        return {"node": bool("sync_meta" in names and c.execute("SELECT 1 FROM sync_meta WHERE k='node'").fetchone()), "bills": n[0], "last": thdate(n[1]), "customers": c.execute("SELECT COUNT(*) FROM customers").fetchone()[0]}
     except sqlite3.Error:
         raise AppError("เปิดไฟล์นี้ไม่ได้ ไม่ใช่ไฟล์ข้อมูลของโปรแกรม หรือไฟล์เสียหาย")
     finally:
@@ -112,10 +113,12 @@ def inspect(path):
 
 
 def restore(path):
-    """ใช้ข้อมูลจากไฟล์แทนของเดิม (ต้องหยุดเซิร์ฟเวอร์ก่อน) ; ของเดิมถูกเก็บสำรองไว้เสมอ"""
-    info = inspect(path)
+    """ใช้ข้อมูลจากไฟล์แทนของเดิมในครั้งเดียว (ผู้เรียกต้องกันไม่ให้มีคนใช้งานระหว่างนี้) ; ของเดิมถูกเก็บสำรองไว้เสมอ"""
+    from . import sync
+    info, nodes = inspect(path), []
     DATA.mkdir(parents=True, exist_ok=True)
     if DB.exists():
+        nodes = sync.nodes_of(DB)
         BACKUPS.mkdir(parents=True, exist_ok=True)
         export(BACKUPS / f"before_restore_{datetime.now():%Y%m%d_%H%M%S}.db")
     src, dst = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True), sqlite3.connect(DB, timeout=15)
@@ -126,6 +129,10 @@ def restore(path):
     finally:
         src.close(), dst.close()
     init()
+    c = connect()
+    with tx(c):
+        sync.after_restore(c, nodes)
+    c.close()
     return info
 
 

@@ -8,7 +8,7 @@ os.environ["FRANK_DATA"], os.environ["FRANK_BACKUPS"] = TMP, TMP + "/bk"
 from datetime import date, timedelta
 import openpyxl
 from fastapi.testclient import TestClient
-from app import db
+from app import db, services
 from app.main import app
 
 
@@ -130,6 +130,85 @@ class Flow(unittest.TestCase):
         m = self.ok(self.spo.post("/api/customers", json=dict(first_name="ลูกค้าเอสพีโอ"))); self.assertEqual(self.bn.get(f"/customers/{m['id']}").status_code, 400)
         self.ok(self.spo.post("/api/sales", json=self.sale(customer_id=m["id"]))); self.ok(self.spo.post("/api/sales", json=self.sale()))
 
+    def test_system_pages_admin_only(self):
+        for url in ("/settings", "/system", "/api/system/backup"):
+            self.assertEqual(self.bn.get(url).status_code, 400, url); self.assertEqual(self.own.get(url).status_code, 200, url)
+        for url in ("restore/check", "restore", "excel?branch=BN", "share", "quit", "move"):
+            r = self.bn.post(f"/api/system/{url}", json={}); self.assertEqual(r.status_code, 400, url); self.assertIn("ผู้ดูแลระบบ", r.text)
+            self.assertEqual(TestClient(app).post(f"/api/system/{url}", json={}).status_code, 401, url)
+        self.bad(self.own.post("/api/system/quit", json={}), "FrankLunettes.exe")
+        self.bad(self.own.post("/api/system/restore/check", content=b"junk" * 999), "ไฟล์"); self.bad(self.own.post("/api/system/restore", json=dict(id="../x")), "เลือกไฟล์")
+        self.bad(self.own.post("/api/system/excel?branch=SPO", content=b"junk" * 999), "Excel")
+        nav = self.bn.get("/").text; self.assertNotIn("/system", nav); self.assertNotIn("/settings", nav)
+        self.assertEqual(list(Path(TMP).glob("upload_*")) + list(Path(TMP).glob("download_*")), [])
+        from unittest import mock
+        ctl = mock.Mock(token="k" * 48)
+        with mock.patch.object(app.state, "ctl", ctl, create=True):
+            self.bad(self.own.post("/api/system/upgrade", json=dict(token="x")), "อนุญาต"); ctl.send.assert_not_called()
+            self.ok(TestClient(app).post("/api/system/upgrade", json=dict(token="k" * 48))); ctl.send.assert_called_once_with("quit")
+            self.ok(self.own.post("/api/system/share", json=dict(on=True))); ctl.send.assert_called_with("share", True)
+            far = TestClient(app, client=("192.168.1.9", 1)); self.ok(far.post("/api/login", json=dict(username="own", password="testpass1")))
+            self.bad(far.post("/api/system/quit", json={}), "เครื่องหลัก")
+
+    def test_admin_manages_accounts(self):
+        o, url = self.own, "/api/settings/users"
+        self.bad(o.post(url, json=dict(name="x", username="x1", password="testpass1", branch_id=99)), "สาขา")
+        self.ok(o.post(url, json=dict(name="เจ้าหน้าที่ SPO", username="Cspo", password="testpass1", branch_id=2, role="staff")))
+        c = db.connect(); i = c.execute("SELECT id FROM users WHERE username='Cspo'").fetchone()[0]; c.close()
+        s = TestClient(app); self.ok(s.post("/api/login", json=dict(username="cspo", password="testpass1"))); self.assertIn("สาขา SPO", s.get("/").text)
+        self.assertEqual(s.post(f"{url}/{i}", json=dict(role="owner")).status_code, 400)
+        self.ok(o.post(f"{url}/{i}", json=dict(username="Cbn", name="ใหม่", branch_id="1", role="staff", password="")))
+        self.assertEqual(s.get("/api/products?q=F1").status_code, 401)   # ย้ายสาขาแล้วต้องล็อกอินใหม่
+        self.ok(s.post("/api/login", json=dict(username="Cbn", password="testpass1"))); self.assertIn("สาขา บางนา", s.get("/").text)
+        self.ok(o.post(f"{url}/{i}", json=dict(password="newpass99"))); self.bad(s.post("/api/login", json=dict(username="Cbn", password="testpass1")), "ไม่ถูกต้อง")
+        self.ok(s.post("/api/login", json=dict(username="Cbn", password="newpass99")))
+        self.bad(o.post(f"{url}/{i}", json=dict(username="OWN")), "มีชื่อผู้ใช้นี้แล้ว"); self.bad(o.post(f"{url}/1", json=dict(role="staff")), "ตัวเอง"); self.bad(o.post(f"{url}/1", json=dict(active=False)), "ตัวเอง")
+        self.ok(o.post(f"{url}/{i}", json=dict(active=False))); self.bad(s.post("/api/login", json=dict(username="Cbn", password="newpass99")), "ไม่ถูกต้อง")
+
+    def test_sell_after_bill_deleted_outside(self):
+        """มีคนลบบิลด้วย DBeaver แต่รายการย่อยยังค้าง: ต้องขายต่อได้ และบิลใหม่ไม่รับของเก่ามา"""
+        db.init(); c = db.connect(); u = dict(c.execute("SELECT * FROM users WHERE role='staff' AND branch_id=1 AND active=1").fetchone())
+        lot = c.execute("SELECT l.id FROM lots l JOIN products p ON p.id=l.product_id WHERE p.code='other'").fetchone()[0]; cu = c.execute("SELECT id FROM customers WHERE code='900001'").fetchone()[0]
+        d = dict(customer_id=cu, lines=[dict(lot_id=lot, qty=1, price="100")], payments=[dict(method="cash", amount="100")])
+        c.execute("BEGIN"); c.execute("PRAGMA defer_foreign_keys=ON")
+        try:
+            old = services.create_sale(c, u, 1, d); c.execute("DELETE FROM sales WHERE id=?", [old])
+            new = services.create_sale(c, u, 1, d); self.assertGreater(new, old)
+            for t in ("sale_lines", "payments"): self.assertEqual(c.execute(f"SELECT COUNT(*) FROM {t} WHERE sale_id=?", [new]).fetchone()[0], 1)
+        finally:
+            c.execute("ROLLBACK"); c.close()
+
+    def test_sale_slip_a4(self):
+        from app.main import doc_pages
+        L = lambda n, d="ก": [dict(description=d) for _ in range(n)]
+        self.assertEqual([[len(p) for p, _ in doc_pages(x, 9, 46)] for x in ([], L(9), L(10), L(5, "ก" * 60), L(1, "ก" * 999))], [[0], [9], [9, 1], [4, 1], [1]])
+        c = db.connect(); lot = c.execute("SELECT l.id FROM lots l JOIN products p ON p.id=l.product_id WHERE p.code='other'").fetchone()[0]; cu = c.execute("SELECT id FROM customers WHERE code='900001'").fetchone()[0]; c.close()
+        r = self.ok(self.bn.post("/api/sales", json=dict(customer_id=cu, lines=[dict(lot_id=lot, qty=1, price="10", description=f"รายการ{i}") for i in range(10)], payments=[dict(method="cash", amount="100")])))
+        h = self.bn.get(f"/print/sale/{r['id']}").text
+        self.assertEqual(h.count('class="sheet"'), 2); self.assertEqual(h.count(">สำเนา<"), 2); self.assertEqual(h.count("***หนึ่งร้อยบาทถ้วน***"), 2); self.assertIn("size:A4", h); self.assertIn("รายการ9", h)
+        self.assertEqual(self.spo.get(f"/print/sale/{r['id']}").status_code, 400); self.assertEqual(self.bn.get("/print/blank/sale").text.count('class="sheet"'), 1)
+
+    def test_receipt_and_tax_a4(self):
+        c = db.connect(); lot = c.execute("SELECT l.id FROM lots l JOIN products p ON p.id=l.product_id WHERE p.code='other'").fetchone()[0]; cu = c.execute("SELECT id FROM customers WHERE code='900001'").fetchone()[0]; c.close()
+        r = self.ok(self.bn.post("/api/sales", json=dict(customer_id=cu, lines=[dict(lot_id=lot, qty=2, price="3640")], payments=[dict(method="transfer", amount="7280")], receipt=True)))
+        h = self.bn.get(f"/print/receipt/{r['id']}").text
+        for t in (r["receipt_no"], "7,280.00", "476.26", "6,803.74", "เงินโอน"): self.assertGreaterEqual(h.count(t), 2, t)
+        self.assertEqual(h.count("ผู้รับเงิน :"), 1); self.assertEqual(h.count(">สำเนา<"), 1); self.assertEqual(self.bn.get(f"/print/tax/{r['id']}").status_code, 400)
+        r = self.ok(self.bn.post("/api/sales", json=dict(customer_id=cu, lines=[dict(lot_id=lot, qty=2, price="1145")], payments=[dict(method="cash", amount="2290")], tax=True)))
+        h = self.bn.get(f"/print/tax/{r['id']}").text
+        for t in (r["tax_no"], "2,290.00", "149.81", "2,140.19", "<span>2.00</span>", "<span>35</span>"): self.assertIn(t, h)
+        self.assertNotIn(">สำเนา<", h); self.assertNotIn("<span>36</span>", h)
+        self.assertEqual(self.bn.get("/print/blank/receipt").text.count('class="sheet"'), 1)
+
+    def test_unexpected_error_is_logged(self):
+        from unittest import mock
+        import sqlite3
+        k = TestClient(app, raise_server_exceptions=False); self.ok(k.post("/api/login", json=dict(username="own", password="testpass1")))
+        for e, word in ((RuntimeError("boom-1"), "log.txt"), (sqlite3.OperationalError("database is locked"), "DBeaver")):
+            with mock.patch("app.services.create_sale", side_effect=e):
+                r = k.post("/api/sales", json={}); self.assertEqual(r.status_code, 500); self.assertIn(word, r.json()["error"])
+        self.assertIn("boom-1", (db.DATA / "log.txt").read_text("utf-8"))
+
     def test_old_database_upgrade(self):
         """ฐานข้อมูลรุ่นก่อน (ไม่มีสาขาของลูกค้า) เปิดด้วยรุ่นนี้แล้วแบ่งสาขาให้เอง"""
         import subprocess
@@ -180,7 +259,51 @@ class Flow(unittest.TestCase):
             r = self.own.get(p); self.assertEqual(r.status_code, 200, p); self.assertNotIn("<b>ทดสอบ", r.text)
         ws = openpyxl.load_workbook(io.BytesIO(self.bn.get("/export").content)).active
         self.assertEqual(ws["A1"].value, "เอกสาร"); self.assertNotIn("f", {x.data_type for r in ws for x in r})
-        self.ok(self.own.post("/api/backup", json={}))
+
+    def test_receipt_prefix_per_branch(self):
+        """SPO ออก SP + 5 หลัก ต่อจากเลขเดิม ; บางนายังเป็น BC + 4 หลัก"""
+        c = db.connect()
+        c.execute("UPDATE branches SET tax_branch='00001',address='ที่อยู่',tax_id='1' WHERE id=2")
+        c.close()
+        p = db.period(db.today())
+        c = db.connect()
+        c.execute("INSERT INTO doc_sequences VALUES(2,'receipt',?,76) ON CONFLICT(branch_id,kind,period) DO UPDATE SET last_no=76", [p])
+        c.close()
+        for cl, want in ((self.spo, rf"SP{p}00077"), (self.spo, rf"SP{p}00078"), (self.bn, rf"BC{p}\d{{4}}")):
+            s = self.ok(cl.post("/api/sales", json=self.sale(receipt=True)))
+            self.assertRegex(s["receipt_no"], f"^{want}$")
+            self.assertIn(s["receipt_no"], cl.get(f"/print/receipt/{s['id']}").text)
+        s = self.ok(self.spo.post("/api/sales", json=self.sale(tax=True)))
+        self.assertRegex(s["tax_no"], rf"^RC{p}\d{{5}}$")
+
+    def test_import_spo_layout(self):
+        """ไฟล์ของ SPO วางต้นทุน/หมายเหตุ และวันที่/ประเภทสลับกับบางนา ; ราคาที่ตั้งไว้แล้วต้องไม่ถูกทับ"""
+        wb = openpyxl.Workbook()
+        p, k, t = wb.active, wb.create_sheet("001-ประวัติลูกค้า"), wb.create_sheet("002-รายการขาย")
+        p.title = "000-รายการสินค้า"
+        p.append(["UPC"]), p.append(["F1", "กรอบ", 9, None, None, "สายตา", "", "", "", "", 5, 9999, "", "Q"]), p.append(["IMPX", "ใหม่", 3, None, None, "สายตา", "", "", "", "", 7, 250, "", "R"])
+        k.append(["รหัส", "ชื่อ", "", "", "", "", "", "", "", "Frame", "Lens", "Type", "วัน/เดือน/ปี"])
+        k.append(["770001", "ทดสอบ", "นำเข้า", "", "", "", "", "", "", "กรอบ1", "เลนส์1", "Reading", "1/2/2569", "+1.00"]), k.append(["900001", "ลูกค้าทั่วไป"])
+        h = [""] * 30
+        h[25], h[26] = "หมายเหตุ", "ต้นทุน"
+        t.append(h)
+        def line(doc, no, net, cash=None, tr=None, card=None, gift=None):
+            t.append([doc, "770001", "", "", no, "IMPX", "ของ", net, 1, net, None, net, cash, tr, card, gift, "SP691200009", 20261205, "Y", "", "", None, "", "R", "R-1", "1+1", 7, 0, 0, "ไทย"])
+        line("6912000901", 1, 100, tr="Y", gift="60"), line("6912000901", 2, 50, card="1111")
+        f = Path(TMP) / "spo.xlsx"
+        wb.save(f)
+        from app import importer
+        r = importer.run(f, "SPO", True)
+        self.assertEqual((r["bills"], r["total"], r["moves"]), (1, 150, 0))
+        c = db.connect()
+        s = c.execute("SELECT * FROM sales WHERE branch_id=2 AND doc_no='6912000901'").fetchone()
+        self.assertEqual((s["receipt_no"], s["remitted"]), ("SP691200009", "2026-12-05"))
+        self.assertEqual([tuple(x) for x in c.execute("SELECT unit_cost,note FROM sale_lines WHERE sale_id=?", [s["id"]])], [(700, "1+1")] * 2)
+        self.assertEqual({tuple(x) for x in c.execute("SELECT method,amount,card_last4 FROM payments WHERE sale_id=?", [s["id"]])}, {("transfer", 4000, ""), ("gift", 6000, ""), ("card", 5000, "1111")})
+        self.assertEqual(tuple(c.execute("SELECT exam_date,type,r FROM prescriptions ORDER BY id DESC LIMIT 1").fetchone()), ("1/2/2569", "Reading", "+1.00"))
+        self.assertEqual([x[0] for x in c.execute("SELECT list_price FROM products WHERE code IN('F1','IMPX') ORDER BY code")], [474500, 25000])
+        self.assertEqual(importer.run(f, "SPO", True)["skipped_bills"], 1)
+        c.close()
 
     def test_bahttext(self):
         for s, t in ((0, "ศูนย์บาทถ้วน"), (728000, "เจ็ดพันสองร้อยแปดสิบบาทถ้วน"), (2150, "ยี่สิบเอ็ดบาทห้าสิบสตางค์"), (110000000, "หนึ่งล้านหนึ่งแสนบาทถ้วน"), (1100, "สิบเอ็ดบาทถ้วน"), (25, "ยี่สิบห้าสตางค์")):
